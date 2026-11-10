@@ -781,6 +781,25 @@ Copied scene caches, provenance, logs and per-task reports are stored under the
 new checkpoint directory's `eval/`. Cache hashes and the RoboTwin revision must
 match the earlier `step50000_50x20_20261105` run; failures stop the workflow.
 
+To evaluate an existing checkpoint independently with RoboScope, run from the
+starVLA repository root:
+
+```bash
+../../envs/roboscope-kit/bin/python \
+  examples/simBenchmarks/Robotwin/eval_files/evaluate_groundingpi_cached.py \
+  --checkpoint /absolute/path/to/pytorch_model.pt \
+  --output /absolute/path/to/fresh-evaluation-directory \
+  --gpus 0,1,2,3,4,5,6,7 \
+  --suites demo_clean demo_randomized
+```
+
+Use a Python environment with RoboScope installed; replace the interpreter path
+above if your environment is elsewhere. `--checkpoint` must be an existing file
+and `--output` must not already exist. `--gpus` selects GPU IDs; use
+`--suites demo_clean` to evaluate only Clean. Each selected suite runs a smoke
+test followed by 50 tasks with 20 episodes each. The entrypoint now lives in
+`eval_files/`; the former `train_files/` entrypoint has been removed.
+
 For a fresh EEF20 run with OpenWAM-matched color jitter and static-window
 resampling, add `--color-jitter 0.2 --filter-static-segments` to
 `run_groundingpi_pi05_eef.sh --output <fresh-experiment-directory>`.

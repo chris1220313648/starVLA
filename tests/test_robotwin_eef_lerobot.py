@@ -233,7 +233,7 @@ def test_rgb_transition_tables_keep_last_sample_and_next_pose(sources, single_ro
 
 
 def test_cached_scene_manifest_rejects_changed_missing_and_wrong_revision(tmp_path):
-    from examples.simBenchmarks.Robotwin.train_files.evaluate_groundingpi_cached import digest, verify_cache
+    from examples.simBenchmarks.Robotwin.eval_files.evaluate_groundingpi_cached import digest, verify_cache
     tasks=['task_a','task_b'];hashes={}
     write_json(tmp_path/'provenance.json',{'revisions':{'robotwin':'fixed'}})
     for suite in ['demo_clean','demo_randomized']:
