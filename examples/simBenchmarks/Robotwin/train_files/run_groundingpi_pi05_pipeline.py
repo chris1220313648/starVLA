@@ -36,6 +36,7 @@ def main():
     parser.add_argument('--output', type=Path, required=True, help='Fresh experiment directory')
     parser.add_argument('--gpus', default='0,1,2,3,4,5,6,7')
     parser.add_argument('--steps', type=int, default=10000)
+    parser.add_argument('--save-interval', type=int, default=1000)
     parser.add_argument('--batch-size', type=int, choices=(1,2,4,8,16), default=16)
     parser.add_argument('--config-yaml', type=Path)
     parser.add_argument('--tune-batch', action='store_true', help='Benchmark all fitting microbatches at fixed effective batch')
@@ -85,6 +86,8 @@ def main():
         parser.error('GPU IDs must be unique integers')
     if args.steps < 1 or args.smoke_steps < 3 or args.workers < 0:
         parser.error('steps must be positive, smoke-steps >=3 and workers >=0')
+    if args.save_interval < 1:
+        parser.error('--save-interval must be positive')
     output = args.output.resolve()
     output.mkdir(parents=True, exist_ok=False)
     (output / 'launch_args.json').write_text(json.dumps(vars(args), default=str, indent=2) + '\n')
@@ -170,7 +173,7 @@ def main():
                 '--workers', str(args.workers), '--train-port', str(args.train_port),
                 '--num-warmup-steps', str(1 if smoke else min(500, max(1,args.steps//10))),
                 '--health-check-interval', str(1 if smoke else 100),
-                '--save-interval', str(args.smoke_steps if smoke else 1000),
+                '--save-interval', str(args.smoke_steps if smoke else args.save_interval),
                 '--output', str(dest)] + extra + (['--knowledge-insulation'] if args.knowledge_insulation else [])
 
     try:
