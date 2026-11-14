@@ -700,6 +700,22 @@ def test_shared_checkpoint_contract_and_legacy_inference(cot_model):
     assert np.isfinite(old.predict_action([sample()],noise=noise,num_inference_steps=2)['normalized_actions']).all()
 
 
+def test_extended_profile_survives_accessed_only_checkpoint_export(cot_model):
+    from starVLA.training.trainer_utils.config_tracker import wrap_config
+    cfg = OmegaConf.create(OmegaConf.to_container(cot_model.config))
+    cfg.framework.cot_profile = cfg.datasets.vla_data.cot_profile = 'groundingpi_extended'
+    cfg.framework.cot_prompt = EXTENDED_COMPOSITE_COT_PROMPT
+    tracked = wrap_config(cfg)
+    model = pi05.GroundingPIPI05(tracked)
+    exported = tracked.export_accessed_config(use_original_values=False)
+    assert exported['framework']['cot_profile'] == 'groundingpi_extended'
+    assert exported['datasets']['vla_data']['cot_profile'] == 'groundingpi_extended'
+    assert exported['framework']['cot_prompt'] == EXTENDED_COMPOSITE_COT_PROMPT
+    restored = pi05.GroundingPIPI05(OmegaConf.create(exported))
+    assert restored.cot_profile == model.cot_profile == 'groundingpi_extended'
+    assert restored.cot_prompt == model.cot_prompt
+
+
 def _ddp_cot_worker(rank,config,rendezvous):
     pi05.GroundingPIInterface=Interface
     model=pi05.GroundingPIPI05(OmegaConf.create(config))

@@ -57,6 +57,11 @@ class GroundingPIPI05(baseframework):
         if self.cot_loss_weight and self.knowledge_insulation:
             raise ValueError('CoT supervision and knowledge insulation cannot be combined')
         self.cot_training_mode = str(self.config.framework.get('cot_training_mode', 'legacy'))
+        self.cot_profile = str(self.config.framework.get('cot_profile', 'groundingpi_target_only'))
+        if self.cot_profile not in ('groundingpi_target_only', 'groundingpi_extended'):
+            raise ValueError('Unsupported cot_profile')
+        if data_cfg.get('cot_profile', self.cot_profile) != self.cot_profile:
+            raise ValueError('Dataset and model cot_profile disagree')
         if self.cot_training_mode not in ('legacy', 'shared_canvas_v1', 'history_canvas_v1', 'separate_head_v1'):
             raise ValueError('Unsupported cot_training_mode')
         self.config.datasets.vla_data.get('history_frames', 0)
