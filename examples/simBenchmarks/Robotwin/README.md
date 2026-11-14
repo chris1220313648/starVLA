@@ -865,3 +865,20 @@ Validation and checkpoint verification disable both training-only operations.
 The pipeline records arguments, source snapshot/diff and environment, checks
 all 2,500 episodes, verifies a 3-step smoke, then trains 50,000 updates and
 runs clean/randomized evaluation with normal RGB (no legacy R/B swap).
+
+### Extended grounding CoT
+
+Run `bash examples/simBenchmarks/Robotwin/train_files/run_groundingpi_pi05_eef_lerobot_rgb_cot01_seen100_extended.sh`
+for RGB EEF20, seen100 instructions, one composite image, no color jitter/static
+resampling, CoT weight 0.1 and 50k steps, followed by cached RoboScope clean and
+randomized evaluation (50 tasks × 20 episodes each). Checkpoints save every 1000
+steps. The launcher uses a separate extended cache and a fresh experiment directory.
+`GPUS`, `BATCH_SIZE`, `TRAIN_PORT`, `OUTPUT_PATH` and `CACHE_SOURCE` override defaults.
+
+`--cot-profile groundingpi_extended` selects all available extended candidate
+answers; the default remains `groundingpi_target_only`. Extended currently requires
+EEF LeRobot, composite images and no history. Only the two bbox sections are mapped
+into composite image coordinates; world XYZ point/trajectory tokens remain unchanged.
+The checkpoint stores the profile and prompt explaining XYZ ranges, quantization and
+physical L/R arms. QC metadata is retained without applying target-only availability
+masks; action attention cannot read ground-truth CoT answers.

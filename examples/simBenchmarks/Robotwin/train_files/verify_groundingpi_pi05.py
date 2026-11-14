@@ -125,6 +125,15 @@ def main():
             labelled = next((row for i in range(len(dataset)) if (row := dataset[i]).get('cot')), None)
         if labelled is None:
             raise ValueError('CoT verification requires at least one labelled frame')
+        if cfg.framework.get('cot_profile') == 'groundingpi_extended':
+            assert serving_cfg.framework.cot_profile == 'groundingpi_extended'
+            assert restored.cot_prompt == cfg.framework.cot_prompt
+            with torch.no_grad():
+                inputs = restored._prefix_inputs([labelled], solutions=[labelled['cot']])
+            supervised = inputs.labels[0][inputs.labels[0].ne(-100)].tolist()
+            decoded = restored.qwen_vl_interface.processor.tokenizer.decode(supervised, clean_up_tokenization_spaces=False)
+            assert decoded.startswith(labelled['cot']), 'Extended CoT answer was truncated or changed'
+            del inputs
         restored.train()
         restored.zero_grad(set_to_none=True)
         with torch.autocast('cuda', dtype=torch.bfloat16):
@@ -145,6 +154,7 @@ def main():
     if restored.knowledge_insulation:
         assert all(np.isfinite(row['fast_token_loss']) and np.isfinite(row['total_loss']) for row in metrics)
     result = dict(status='passed', checkpoint=str(checkpoint), strict_reload=True,
+                  cot_profile=cfg.framework.get('cot_profile', 'groundingpi_target_only'),
                   samples=len(samples), output_shape=list(actual.shape), knowledge_insulation_gradients=isolation,
                   cot_gradients=cot_gradients,
                   reload_max_abs_error=float(np.max(np.abs(reference-actual))),

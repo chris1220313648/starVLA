@@ -57,7 +57,8 @@ def prepare(args):
             return prepare_lerobot(args.dataset_root, args.data_root,
                                    args.cot_root if args.with_cot else None,
                                    image_input_mode=getattr(args, 'image_input_mode', 'composite'),
-                                   instruction_source=getattr(args, 'instruction_source', 'default'))
+                                   instruction_source=getattr(args, 'instruction_source', 'default'),
+                                   cot_profile=getattr(args, 'cot_profile', 'groundingpi_target_only'))
         manifest = prepare_eef(args.raw_data, args.data_root)
         if getattr(args, 'with_cot', False):
             from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_lerobot_dataset import source_fingerprint
@@ -120,6 +121,11 @@ def config(args):
     from omegaconf import OmegaConf
     framework = getattr(args, 'framework', 'pi_v3')
     cfg = OmegaConf.load(getattr(args, 'config_yaml', None) or HERE / ({'pi05': 'groundingpipi05_clean.yaml', 'pi05_eef': 'groundingpipi05_eef_clean.yaml'}.get(framework, 'groundingpipi_v3_clean.yaml')))
+    cot_profile = getattr(args, 'cot_profile', 'groundingpi_target_only')
+    if cot_profile == 'groundingpi_extended' and (framework != 'pi05_eef' or not args.with_cot or
+            getattr(args, 'dataset_root', None) is None or getattr(args, 'image_input_mode', 'composite') != 'composite' or
+            cfg.datasets.vla_data.get('history_frames', 0)):
+        raise ValueError('Extended CoT requires pi05_eef LeRobot composite images without history')
     if getattr(args, "knowledge_insulation", False):
         if framework != "pi05":
             raise ValueError("Knowledge insulation requires pi05")
@@ -162,6 +168,11 @@ def config(args):
         separate = getattr(args, 'image_input_mode', 'composite') == 'separate'
         cfg.framework.cot_training_mode = 'separate_head_v1' if separate else 'shared_canvas_v1'
         cfg.framework.cot_prompt = SEPARATE_COT_PROMPT if separate else COMPOSITE_COT_PROMPT
+        if cot_profile == 'groundingpi_extended':
+            from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_lerobot_dataset import EXTENDED_COMPOSITE_COT_PROMPT
+            cfg.datasets.vla_data.cot_profile = cot_profile
+            cfg.framework.cot_profile = cot_profile
+            cfg.framework.cot_prompt = EXTENDED_COMPOSITE_COT_PROMPT
     history = int(cfg.datasets.vla_data.get('history_frames', 0))
     if history:
         if framework != 'pi05_eef' or getattr(args, 'dataset_root', None) is None or args.image_input_mode != 'composite' or not args.with_cot:
@@ -379,7 +390,7 @@ def train(args):
         raise ValueError('Run validate at the requested image size before preparing a launch')
     history_cfg = config(args).datasets.vla_data
     history = int(history_cfg.get('history_frames', 0))
-    expected_count = 5 if history else 3 if separate else 1
+    expected_count = 5 if history else 3 if separate or getattr(args, 'framework', None) != 'pi05_eef' else 1
     if history and report.get('model_contract', {}).get('history') != dict(frames=history, stride=int(history_cfg.history_stride), include_first=True, pad='current', cot_target='current'):
         raise ValueError('Run validate with the requested history contract')
     if report.get('model_contract', {}).get('image_count') != expected_count:
@@ -441,6 +452,8 @@ def train(args):
         guarded += ['--cot-root', str(args.cot_root.resolve()), '--cot-loss-weight', str(args.cot_loss_weight)]
     if getattr(args, 'with_cot', False):
         guarded.append('--with-cot')
+    if getattr(args, 'cot_profile', 'groundingpi_target_only') != 'groundingpi_target_only':
+        guarded += ['--cot-profile', args.cot_profile]
     if getattr(args, 'config_yaml', None):
         guarded += ['--config-yaml', str(args.config_yaml.resolve())]
     if getattr(args, 'knowledge_insulation', False):
@@ -477,6 +490,7 @@ def main():
     parser.add_argument('--save-interval', type=int)
     parser.add_argument('--dataset-root', type=Path, help='Read EEF20 LeRobot v3 instead of HDF5')
     parser.add_argument('--with-cot', action='store_true')
+    parser.add_argument('--cot-profile', choices=('groundingpi_target_only', 'groundingpi_extended'), default='groundingpi_target_only')
     parser.add_argument('--image-input-mode', choices=('composite', 'separate'), default='composite')
     parser.add_argument('--cot-root', type=Path, default=Path(
         '/share/project/robot-rfm/robot-processed-data/lerobot_v3_data/robotwin2.0_Lerobotv3_cot/clean/20261029_v1'))
@@ -504,6 +518,8 @@ def main():
         parser.error('--dataset-root requires pi05_eef')
     if args.with_cot and args.framework != 'pi05_eef':
         parser.error('--with-cot requires pi05_eef')
+    if args.cot_profile == 'groundingpi_extended' and (not args.with_cot or args.dataset_root is None or args.image_input_mode != 'composite'):
+        parser.error('Extended CoT requires --with-cot, --dataset-root and composite images')
     if args.instruction_source == 'seen' and args.dataset_root is None:
         parser.error('--instruction-source seen requires --dataset-root')
     if args.image_input_mode == 'separate' and (args.framework != 'pi05_eef' or args.dataset_root is None):
@@ -520,6 +536,7 @@ def main():
         if args.data_root == DATA:
             suffix = ('lerobot_cot_separate_v1' if args.image_input_mode == 'separate' and args.with_cot else
                       'lerobot_separate_v1' if args.image_input_mode == 'separate' else
+                      'lerobot_cot_extended_canvas_v1' if args.cot_profile == 'groundingpi_extended' else
                       'lerobot_cot_canvas_v1' if args.with_cot else 'lerobot_v1')
             if args.instruction_source == 'seen':
                 suffix = suffix.removesuffix('_v1') + '_seen100_v1'

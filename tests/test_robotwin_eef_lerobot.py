@@ -16,12 +16,19 @@ from transformers.models.qwen3.modeling_qwen3 import Qwen3Model
 
 from examples.simBenchmarks.Robotwin.robotwin_eef import eef20, to_ee16, unnormalize
 from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_lerobot_dataset import (
-    CAMERAS, COMPOSITE_COT_PROMPT, RobotwinEEFLeRobotDataset, ShardCache, map_cot_to_composite, prepare,
+    CAMERAS, COMPOSITE_COT_PROMPT, EXTENDED_COMPOSITE_COT_PROMPT, RobotwinEEFLeRobotDataset,
+    ShardCache, map_cot_to_composite, map_extended_cot_to_composite, prepare,
 )
 from starVLA.model.framework.VLM4A import GroundingPIPI05 as pi05
 
 BBOX = '<|object_ref_start|>bottle<|object_ref_end|><|box_start|><371><636><825><917><|box_end|>'
 MAPPED_BBOX = '<|object_ref_start|>bottle<|object_ref_end|><|box_start|><371><424><825><611><|box_end|>'
+EXTENDED = ('bbox.objects:\n' + BBOX + '\nbbox.interaction_target:\nL:' + BBOX +
+            '\nR:<|object_ref_start|>cup<|object_ref_end|>\npoint.interaction_points:\n'
+            'L:<|object_ref_start|>interaction point<|object_ref_end|><|box_start|><507><418><388><|box_end|>\n'
+            'R:unknown\npoint.trajectory:\n'
+            'L:<|object_ref_start|>trajectory<|object_ref_end|><|box_start|><349><403><471>,<507><418><388><|box_end|>\n'
+            'R:unknown')
 
 
 def write_json(path, value):
@@ -98,6 +105,87 @@ def sources(tmp_path):
     parquet(dataset/'annotations/data/chunk-000/file-000.parquet',qc)
     parquet(cot/'shared/annotations/episode_mapping.parquet',mapping)
     return root,cot,cache
+
+
+@pytest.fixture
+def extended_sources(sources):
+    import shutil
+    root, cot, cache = sources
+    extended = cot/'datasets/groundingpi_extended'
+    shutil.copytree(cot/'datasets/groundingpi_target_only', extended)
+    write_json(extended/'meta/cot_contract.json', dict(profile='groundingpi_extended', bbox_camera='observation.images.cam_high'))
+    (extended/'meta/model_visible_setup.txt').write_text('World XYZ, X/Y [-1,1] meters, Z [0,2] meters; 0-999.')
+    path = extended/'data/chunk-000/file-000.parquet'
+    rows = pd.read_parquet(path)
+    rows['annotation.cot'] = EXTENDED
+    rows['annotation.cot_available'] = True
+    rows.to_parquet(path, index=False)
+    path = extended/'annotations/data/chunk-000/file-000.parquet'
+    rows = pd.read_parquet(path)
+    rows['minimal_format_metadata_json'] = json.dumps({'candidate_only': True, 'train_export_ready': False})
+    rows.to_parquet(path, index=False)
+    return sources
+
+
+def test_extended_mapping_preserves_world_xyz_and_unlocalized_refs():
+    mapped = map_extended_cot_to_composite(EXTENDED)
+    assert mapped == EXTENDED.replace(BBOX, MAPPED_BBOX)
+    assert mapped.split('point.interaction_points:')[1] == EXTENDED.split('point.interaction_points:')[1]
+    assert 'R:<|object_ref_start|>cup<|object_ref_end|>' in mapped
+    multi = BBOX.replace('<825><917><|box_end|>', '<825><917>,<0><3><999><999><|box_end|>')
+    assert map_cot_to_composite(multi) in map_extended_cot_to_composite(EXTENDED.replace(BBOX, multi))
+    for bad in (EXTENDED.replace('bbox.objects:', 'objects:'), EXTENDED.replace('<825>', '<1000>'),
+                EXTENDED.replace('<507><418><388>', '<507><1000><388>'),
+                EXTENDED.replace('<507><418><388>', '<507><418><388><1>'),
+                EXTENDED.replace('R:unknown', 'X:unknown'), EXTENDED + 'junk'):
+        with pytest.raises(ValueError):
+            map_extended_cot_to_composite(bad)
+
+
+def test_extended_uses_full_labels_and_isolates_cache(extended_sources):
+    root, cot, cache = extended_sources
+    index = prepare(root, cache, cot, cot_profile='groundingpi_extended', instruction_source='seen')
+    assert index['cot_eligible_frames'] == index['total_samples'] == 5
+    assert index['cot_profile'] == 'groundingpi_extended'
+    cfg = SimpleNamespace(data_root_dir=cache, cot_profile='groundingpi_extended', instruction_source='seen')
+    dataset = RobotwinEEFLeRobotDataset(cfg, training=False)
+    # This frame has no target-only answer, but its extended answer remains eligible.
+    row = dataset[1]
+    assert row['cot'] == EXTENDED.replace(BBOX, MAPPED_BBOX)
+    assert row['cot_metadata']['answer_available'] and row['cot_metadata']['candidate_only']
+    assert not row['cot_metadata']['train_export_ready']
+    assert row['lang'] == 'task0 seen 0'
+    with pytest.raises(ValueError, match='source changed'):
+        prepare(root, cache, cot, instruction_source='seen')
+    with pytest.raises(ValueError, match='cot_profile disagree'):
+        RobotwinEEFLeRobotDataset(SimpleNamespace(data_root_dir=cache, instruction_source='seen'))
+    contract = cot/'datasets/groundingpi_extended/meta/cot_contract.json'
+    contract.write_text(contract.read_text() + ' ')
+    with pytest.raises(ValueError, match='source changed'):
+        prepare(root, cache, cot, cot_profile='groundingpi_extended', instruction_source='seen')
+
+
+def test_extended_config_and_guarded_launch(extended_sources):
+    from examples.simBenchmarks.Robotwin.train_files import groundingpi_robotwin as runner
+    root, cot, cache = extended_sources
+    args = SimpleNamespace(framework='pi05_eef', dataset_root=root, cot_root=cot, with_cot=True,
+        cot_profile='groundingpi_extended', cot_loss_weight=.1, instruction_source='seen',
+        image_input_mode='composite', data_root=cache, raw_data=cache.parent/'unused', model=cache.parent/'model',
+        output=cache.parent/'run', batch_size=2, workers=0, steps=3, gpus=1, train_port=29865,
+        image_size=224, dry_run=True)
+    manifest = runner.prepare(args)
+    write_json(runner.validation_path(args), dict(passed=True, manifest=manifest,
+        model_contract={'image_size': [384,320], 'image_count': 1}))
+    write_json(args.model/'config.json', {})
+    runner.train(args)
+    cfg = OmegaConf.load(args.output/'launch.yaml')
+    assert cfg.datasets.vla_data.cot_profile == cfg.framework.cot_profile == 'groundingpi_extended'
+    assert cfg.framework.cot_prompt == EXTENDED_COMPOSITE_COT_PROMPT
+    assert cfg.framework.cot_training_mode == 'shared_canvas_v1'
+    assert '--cot-profile groundingpi_extended' in (args.output/'launch_command.sh').read_text()
+    args.image_input_mode = 'separate'
+    with pytest.raises(ValueError, match='Extended CoT requires'):
+        runner.config(args)
 
 
 def test_loading_alignment_padding_images_and_optional_cot(sources):
@@ -553,6 +641,27 @@ def test_answers_never_condition_actions_and_cache_matches(cot_model):
     inference=model._prefix_inputs([row])
     torch.testing.assert_close(labelled.input_ids[labelled.prefix_mask],inference.input_ids[inference.attention_mask])
     assert 'ENTIRE composite' in model._prefix_prompts([row])[0]
+
+
+def test_extended_joint_gradients_and_action_isolation(cot_model):
+    model = cot_model
+    model.cot_prompt = EXTENDED_COMPOSITE_COT_PROMPT
+    row = dict(sample(), cot=map_extended_cot_to_composite(EXTENDED))
+    output = shared_output(model.train(), [row])
+    output['cot_loss'].backward()
+    assert model.qwen_vl_interface.model.lm_head.weight.grad.abs().sum() > 0
+    assert model.language_model.layers[-1].mlp.down_proj.weight.grad.abs().sum() > 0
+    assert all(p.grad is None for p in model.action_model.parameters())
+    model.zero_grad(set_to_none=True)
+    model.eval()
+    noisy, time = torch.randn(1,3,2), torch.tensor([.5])
+    with torch.no_grad():
+        first, _, _ = model._cot_velocity([row], noisy, time)
+        changed = dict(row, cot=row['cot'].replace('<507><418><388>', '<999><0><999>'))
+        second, _, _ = model._cot_velocity([changed], noisy, time)
+        missing, _, _ = model._cot_velocity([dict(row, cot=None)], noisy, time)
+    for actual in (second, missing):
+        torch.testing.assert_close(first, actual, atol=1e-6, rtol=1e-5)
 
 
 def test_text_causality_and_prefix_isolation(cot_model):

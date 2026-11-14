@@ -47,6 +47,7 @@ def main():
     parser.add_argument('--eef', action='store_true', help='EEF20, continuous expert state, 32 actions, 384x320 composed image')
     parser.add_argument('--dataset-root', type=Path)
     parser.add_argument('--with-cot', action='store_true')
+    parser.add_argument('--cot-profile', choices=('groundingpi_target_only', 'groundingpi_extended'), default='groundingpi_target_only')
     parser.add_argument('--image-input-mode', choices=('composite', 'separate'), default='composite')
     parser.add_argument('--train-only', action='store_true', help='Verify the final checkpoint and stop without evaluation')
     parser.add_argument('--cot-root', type=Path, default=Path(
@@ -69,6 +70,8 @@ def main():
         parser.error('--dataset-root requires --eef')
     if args.with_cot and not args.eef:
         parser.error('--with-cot requires --eef')
+    if args.cot_profile == 'groundingpi_extended' and (not args.with_cot or args.dataset_root is None or args.image_input_mode != 'composite'):
+        parser.error('Extended CoT requires --with-cot, --dataset-root and composite images')
     if args.instruction_source == 'seen' and args.dataset_root is None:
         parser.error('--instruction-source seen requires --dataset-root')
     if args.image_input_mode == 'separate' and (not args.eef or args.dataset_root is None):
@@ -105,6 +108,7 @@ def main():
     state = dict(status='starting', pid=os.getpid(), gpus=gpus, steps=args.steps,
                  batch_size=args.batch_size, image_size=image_size, image_input_mode=args.image_input_mode,
                  with_cot=args.with_cot, eef=args.eef, knowledge_insulation=args.knowledge_insulation, attempts=[])
+    state['cot_profile'] = args.cot_profile
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=args.gpus,
                NO_ALBUMENTATIONS_UPDATE='1', OMP_NUM_THREADS='4', PYTHONUNBUFFERED='1',
                # Preserve FP32 expert parameters at serving; predict_action autocasts.
@@ -162,6 +166,8 @@ def main():
             extra += ['--cot-root', str(args.cot_root), '--cot-loss-weight', str(args.cot_loss_weight)]
         if args.with_cot:
             extra.append('--with-cot')
+        if args.cot_profile != 'groundingpi_target_only':
+            extra += ['--cot-profile', args.cot_profile]
         for name in ('raw_data', 'data_root'):
             value = getattr(args, name)
             if value is not None:

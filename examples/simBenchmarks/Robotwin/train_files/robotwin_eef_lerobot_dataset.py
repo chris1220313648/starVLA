@@ -19,6 +19,7 @@ from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_dataset import wri
 CAMERAS = ('cam_high', 'cam_left_wrist', 'cam_right_wrist')
 DEFAULT_DATASET = Path('/share/project/robot-rfm/robot-processed-data/lerobot_v3_data/robotwin2.0_EEF20_Lerobotv3')
 DEFAULT_COT = Path('/share/project/robot-rfm/robot-processed-data/lerobot_v3_data/robotwin2.0_Lerobotv3_cot/clean/20261029_v1')
+COT_PROFILES = ('groundingpi_target_only', 'groundingpi_extended')
 
 
 COMPOSITE_COT_PROMPT = (
@@ -34,6 +35,20 @@ SEPARATE_COT_PROMPT = (
     'Locate only the current or next directly manipulated objects or parts in the FIRST (head camera) '
     'image for this task, including held objects. Return GroundingPI bbox entries only, without arm '
     'labels, using xyxy coordinates on the 0-999 grid of the FIRST image.'
+)
+
+EXTENDED_COMPOSITE_COT_PROMPT = (
+    'The image is a three-view composite: the head view occupies the full width of the top two thirds; '
+    'the left and right wrist views are at the bottom. Return bbox.objects, bbox.interaction_target, '
+    'point.interaction_points and point.trajectory, using GroundingPI object references and coordinate tokens. '
+    'All bounding boxes refer to the current TOP HEAD VIEW and use xyxy coordinates on the 0-999 grid '
+    'of the ENTIRE composite image. L and R identify the robot physical left and right arms. '
+    'Interaction targets are current or next directly manipulated objects, including held objects. '
+    'Interaction points and trajectories are 3D gripper TCP positions in WORLD XYZ, NOT image coordinates: '
+    'X/Y in [-1,1] meters and Z in [0,2] meters, each axis quantized to 0-999. '
+    'Trajectory tuples are in time order; the strictly future next known interaction point is also '
+    'the trajectory endpoint. These 3D tuples are a project extension of GroundingPI. '
+    'An object reference without a box has unknown image location; unknown is not a negative label.'
 )
 
 
@@ -61,6 +76,62 @@ def map_cot_to_composite(answer):
     if not pieces or answer[cursor:].strip():
         raise ValueError('Invalid target-only CoT bbox syntax')
     return ''.join(pieces) + answer[cursor:]
+
+
+def map_extended_cot_to_composite(answer):
+    """Transform only bbox sections; world-coordinate tokens must remain unchanged."""
+    headers = ('bbox.objects:', 'bbox.interaction_target:', 'point.interaction_points:', 'point.trajectory:')
+    entry = re.compile(r'<\|object_ref_start\|>([^<>]+)<\|object_ref_end\|>'
+                       r'(?:<\|box_start\|>([^\n]*?)<\|box_end\|>)?')
+    section, arms, populated, result = -1, set(), False, []
+    for line in answer.splitlines(keepends=True):
+        text = line.strip()
+        if text in headers:
+            if headers.index(text) != section + 1 or (section >= 0 and not populated):
+                raise ValueError('Invalid extended CoT section order or empty section')
+            if section >= 1 and arms != {'L', 'R'}:
+                raise ValueError('Extended CoT requires both physical arms')
+            section += 1
+            arms, populated = set(), False
+            result.append(line)
+            continue
+        if section < 0 or not text:
+            raise ValueError('Invalid extended CoT section body')
+        if section >= 1:
+            if text[:2] not in ('L:', 'R:') or text[0] in arms:
+                raise ValueError('Invalid extended CoT arm label')
+            arms.add(text[0])
+            text = text[2:]
+        if text == 'unknown':
+            result.append(line)
+            populated = True
+            continue
+        cursor, converted = 0, []
+        for match in entry.finditer(text):
+            if text[cursor:match.start()].strip() not in ('', ','):
+                raise ValueError('Invalid extended CoT entry separator')
+            payload = match.group(2)
+            replacement = match.group(0)
+            if section < 2:
+                if payload is not None:
+                    replacement = map_cot_to_composite(replacement)
+            else:
+                label = 'interaction point' if section == 2 else 'trajectory'
+                if match.group(1) != label or payload is None or not re.fullmatch(r'<\d+><\d+><\d+>(?:,<\d+><\d+><\d+>)*', payload):
+                    raise ValueError('Invalid extended CoT world XYZ tuples')
+                values = [int(v) for v in re.findall(r'<(\d+)>', payload)]
+                if max(values) > 999 or len(values) > (3 if section == 2 else 15):
+                    raise ValueError('Extended CoT XYZ coordinates or trajectory length out of range')
+            converted.append(text[cursor:match.start()] + replacement)
+            cursor = match.end()
+        if not converted or text[cursor:].strip():
+            raise ValueError('Invalid extended CoT entry syntax')
+        # Preserve point/trajectory sections byte-for-byte, including their formatting.
+        result.append(line if section >= 2 else line.replace(text, ''.join(converted) + text[cursor:], 1))
+        populated = True
+    if section != 3 or not populated or arms != {'L', 'R'}:
+        raise ValueError('Incomplete extended CoT answer')
+    return ''.join(result)
 
 
 def episode_metadata(root):
@@ -105,16 +176,19 @@ class ShardCache:
 
 
 class CoTAnnotations:
-    def __init__(self, root, sources, image_input_mode='composite'):
+    def __init__(self, root, sources, image_input_mode='composite', profile='groundingpi_target_only'):
         if image_input_mode not in ('composite', 'separate'):
             raise ValueError(f'Unsupported image_input_mode: {image_input_mode}')
         self.image_input_mode = image_input_mode
+        if profile not in COT_PROFILES or (profile == 'groundingpi_extended' and image_input_mode != 'composite'):
+            raise ValueError('Extended CoT requires composite images; unsupported CoT profile or input mode')
+        self.profile = profile
         self.root = Path(root).resolve()
-        self.dataset = self.root / 'datasets/groundingpi_target_only'
+        self.dataset = self.root / 'datasets' / profile
         self.info = json.loads((self.dataset / 'meta/info.json').read_text())
         contract = json.loads((self.dataset / 'meta/cot_contract.json').read_text())
-        if contract['profile'] != 'groundingpi_target_only' or contract['bbox_camera'] != 'observation.images.cam_high':
-            raise ValueError('Expected target-only CoT on the current head camera')
+        if contract['profile'] != profile or contract['bbox_camera'] != 'observation.images.cam_high':
+            raise ValueError('Expected matching CoT profile on the current head camera')
         mapping = pd.read_parquet(self.root / 'shared/annotations/episode_mapping.parquet')
         self.episodes = episode_metadata(self.dataset)
         lookup = {}
@@ -139,7 +213,8 @@ class CoTAnnotations:
         if not self.annotation_root.is_dir():
             self.annotation_root = self.root / 'shared/annotations'
         self.answers = ShardCache(['episode_index', 'frame_index', 'index', 'annotation.cot', 'annotation.cot_available'])
-        self.qc = ShardCache(['episode_index', 'frame_index', 'index', 'metadata_json', 'target_only_metadata_json'])
+        self.qc_column = 'minimal_format_metadata_json' if profile == 'groundingpi_extended' else 'target_only_metadata_json'
+        self.qc = ShardCache(['episode_index', 'frame_index', 'index', 'metadata_json', self.qc_column])
 
     def sample(self, episode_id, frame):
         cot_id = self.mapping[episode_id]
@@ -156,10 +231,13 @@ class CoTAnnotations:
         available = bool(row['annotation.cot_available']) and isinstance(answer, str) and bool(answer.strip())
         coordinate_frame = 'composite_320x384_v1' if self.image_input_mode == 'composite' else 'head_camera_320x240_v1'
         if available and self.image_input_mode == 'composite':
-            answer = map_cot_to_composite(answer)
+            answer = (map_extended_cot_to_composite if self.profile == 'groundingpi_extended' else map_cot_to_composite)(answer)
+        qc_metadata = json.loads(qc[self.qc_column])
+        if self.profile == 'groundingpi_extended':
+            qc_metadata = dict(metadata, **qc_metadata, answer_available=available)
         return dict(cot=answer if available else None,
                     cot_coordinate_frame=coordinate_frame, lang=metadata['cot_primary_instruction'],
-                    cot_metadata=json.loads(qc['target_only_metadata_json']), cot_episode_index=cot_id)
+                    cot_metadata=qc_metadata, cot_episode_index=cot_id)
 
 
     def validate(self):
@@ -175,19 +253,22 @@ class CoTAnnotations:
                 np.testing.assert_array_equal(table['index'], np.arange(int(ep['dataset_from_index']), int(ep['dataset_from_index']) + int(ep['length'])))
             valid = rows['annotation.cot_available'] & rows['annotation.cot'].fillna('').str.strip().ne('')
             for answer in rows.loc[valid, 'annotation.cot'].unique():
-                map_cot_to_composite(answer)  # validate native bbox syntax in either input mode
+                (map_extended_cot_to_composite if self.profile == 'groundingpi_extended' else map_cot_to_composite)(answer)
             eligible += int(valid.sum())
         return eligible
 
 
-def source_fingerprint(root, cot_root, image_input_mode='composite', instruction_paths=()):
+def source_fingerprint(root, cot_root, image_input_mode='composite', instruction_paths=(), cot_profile='groundingpi_target_only'):
     paths = [root / 'source_episodes.jsonl', *sorted((root / 'meta').rglob('*')),
              *sorted((root / 'data').rglob('*.parquet')), *sorted((root / 'videos').rglob('*.mp4'))]
     if cot_root is not None:
         paths += sorted(Path(cot_root).rglob('*.parquet'))
-        paths += sorted((Path(cot_root) / 'datasets/groundingpi_target_only/meta').glob('*.json'))
-        paths += [Path(cot_root) / 'datasets/groundingpi_target_only/meta/model_visible_setup.txt']
+        paths += sorted((Path(cot_root) / 'datasets' / cot_profile / 'meta').glob('*.json'))
+        paths += [Path(cot_root) / 'datasets' / cot_profile / 'meta/model_visible_setup.txt']
     digest = hashlib.sha256()
+    if cot_profile != 'groundingpi_target_only':
+        digest.update(cot_profile.encode())
+        digest.update(EXTENDED_COMPOSITE_COT_PROMPT.encode())
     if instruction_paths:
         digest.update(b'instruction_source=seen100_v1')
         for path in instruction_paths:
@@ -202,7 +283,9 @@ def source_fingerprint(root, cot_root, image_input_mode='composite', instruction
     return digest.hexdigest()
 
 
-def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite', instruction_source='default'):
+def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite', instruction_source='default', cot_profile='groundingpi_target_only'):
+    if cot_profile not in COT_PROFILES or (cot_profile == 'groundingpi_extended' and (cot_root is None or image_input_mode != 'composite')):
+        raise ValueError('Extended CoT requires annotations and composite images; unsupported CoT profile or input mode')
     if instruction_source not in ('default', 'seen'):
         raise ValueError(f'Unsupported instruction_source: {instruction_source}')
     if image_input_mode not in ('composite', 'separate'):
@@ -233,8 +316,8 @@ def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite
                 raise ValueError(f'Expected 100 valid seen instructions: {path}')
             instruction_paths.append(path)
             seen_instructions[int(source['episode_index'])] = texts
-    cot = CoTAnnotations(cot_root, sources, image_input_mode) if cot_root is not None else None
-    fingerprint = source_fingerprint(root, cot_root, image_input_mode, instruction_paths)
+    cot = CoTAnnotations(cot_root, sources, image_input_mode, cot_profile) if cot_root is not None else None
+    fingerprint = source_fingerprint(root, cot_root, image_input_mode, instruction_paths, cot_profile)
     cache.mkdir(parents=True, exist_ok=True)
     with (cache / 'prepare.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -304,6 +387,8 @@ def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite
                       cot_episode_mapping=cot.mapping if cot else {}, cot_eligible_frames=cot_eligible,
                       cot_coordinate_frame=(('composite_320x384_v1' if image_input_mode == 'composite' else 'head_camera_320x240_v1') if cot else None),
                       image_input_mode=image_input_mode, instruction_source=instruction_source)
+        if cot_profile != 'groundingpi_target_only':
+            result['cot_profile'] = cot_profile
         write_json(cache / 'dataset_statistics.json', {'robotwin_eef': dict(**stats, num_trajectories=len(rows), num_transitions=result['total_samples'])})
         write_json(index_path, result)
         return result
@@ -340,10 +425,13 @@ class RobotwinEEFLeRobotDataset(Dataset):
         if self.history_frames and getattr(data_cfg, 'image_input_mode', 'composite') != 'composite':
             raise ValueError('History requires composite images')
         self.cot = None
+        profile = getattr(data_cfg, 'cot_profile', 'groundingpi_target_only')
+        if profile != self.index.get('cot_profile', 'groundingpi_target_only'):
+            raise ValueError('Dataset config and prepared cot_profile disagree')
         if self.index['cot_root']:
             source = Path(self.index['source']) / 'source_episodes.jsonl'
             self.cot = CoTAnnotations(self.index['cot_root'], [json.loads(s) for s in source.read_text().splitlines()],
-                                      self.index.get('image_input_mode', 'composite'))
+                                      self.index.get('image_input_mode', 'composite'), profile)
         self.image_input_mode = getattr(data_cfg, 'image_input_mode', self.index.get('image_input_mode', 'composite'))
         if self.image_input_mode != self.index.get('image_input_mode', 'composite'):
             raise ValueError('Dataset config and prepared image_input_mode disagree')

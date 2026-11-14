@@ -151,7 +151,7 @@ def test_dry_run_requires_validation_and_never_launches(data,monkeypatch,size,ac
     runner.write_json(runner.validation_path(data),{'passed':False,'manifest':manifest})
     with pytest.raises(ValueError,match='validate'):runner.train(data)
     runner.write_json(runner.validation_path(data),{'passed':True,'manifest':manifest,
-        'model_contract':{'image_size':[size,size]}})
+        'model_contract':{'image_size':[size,size], 'image_count':3}})
     runner.write_json(data.data_root/'dataset_statistics.json',{})
     data.model.mkdir();(data.model/'config.json').write_text('{}')
     monkeypatch.setattr(runner.subprocess,'run',lambda *a,**k:pytest.fail('dry run launched training'))
@@ -219,7 +219,9 @@ def test_accumulation_callbacks_only_run_after_optimizer_step(monkeypatch):
     trainer.model=torch.nn.Linear(1,1)
     trainer.config=OmegaConf.create({'trainer':{'max_train_steps':2,'eval_interval':2,'save_interval':2}})
     trainer.completed_steps=0
-    trainer.accelerator=SimpleNamespace(sync_gradients=False,is_local_main_process=False)
+    trainer.accelerator=SimpleNamespace(sync_gradients=False,is_local_main_process=False,device=torch.device('cpu'))
+    monkeypatch.setattr(torch.cuda, 'max_memory_reserved', lambda: 0)
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda _: SimpleNamespace(total_memory=1))
     trainer._log_training_config=Mock()
     trainer._create_data_iterators=Mock()
     trainer._get_next_batch=Mock(return_value=None)
@@ -275,7 +277,7 @@ def test_pi05_launch_and_normalized_state_contract(data, monkeypatch):
     torch.testing.assert_close(value['state.left_joints'], torch.tensor([-1.,0.,1.]))
     manifest = runner.prepare(data)
     runner.write_json(runner.validation_path(data), {'passed':True, 'manifest':manifest,
-        'model_contract':{'image_size':[224,224]}})
+        'model_contract':{'image_size':[224,224], 'image_count':3}})
     runner.write_json(data.data_root/'dataset_statistics.json', {})
     data.model.mkdir(); (data.model/'config.json').write_text('{}')
     monkeypatch.setattr(runner.subprocess, 'run', lambda *a, **k: pytest.fail('dry run launched'))
