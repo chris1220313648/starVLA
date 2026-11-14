@@ -123,8 +123,8 @@ def main():
                    OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1', TOKENIZERS_PARALLELISM='false',
                    TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD='1', ROBOTWIN_SHARED_ENGINE='0',
                    GROUNDINGPI_VERIFY_PATH=marker, ROBOTWIN_INSTRUCTION_SEED_LIMIT='100')
-        for suite in args.suites:
-            for smoke in (True, False):
+        for smoke in (True, False):
+            for suite in args.suites:
                 name = f'{suite}-smoke' if smoke else suite
                 summary['state'] = name
                 write_json(args.output/'summary.json', summary)
