@@ -26,6 +26,15 @@ def write_json(path, value):
     temporary.replace(path)
 
 
+def load_cot_annotations(episodes, cot_root):
+    from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_lerobot_dataset import CoTAnnotations
+    # HDF5 ordering differs from annotation IDs; join by original task/episode.
+    sources = [dict(episode_index=i, source_task=row['task'],
+                    local_episode_index=int(Path(row['path']).stem.removeprefix('episode')),
+                    length=row['length']) for i, row in enumerate(episodes)]
+    return CoTAnnotations(cot_root, sources)
+
+
 def prepare(raw_root, cache_root):
     raw_root, cache_root = Path(raw_root).resolve(), Path(cache_root).resolve()
     if raw_root == cache_root or raw_root in cache_root.parents or cache_root in raw_root.parents:
@@ -100,6 +109,10 @@ class RobotwinEEFDataset(Dataset):
         self.stats = json.loads((self.cache_root / 'dataset_statistics.json').read_text())
         self._last_episode = None
         self._last_values = None
+        self.cot = None
+        if getattr(data_cfg, 'with_cot', False):
+            self.cot = load_cot_annotations(self.episodes, data_cfg.cot_root)
+            self._cot_episode_ids = {row['path']: i for i, row in enumerate(self.episodes)}
 
     def __len__(self):
         return self.ends[-1]
@@ -151,10 +164,16 @@ class RobotwinEEFDataset(Dataset):
         if self.training and self.color_jitter:
             for enhance in (ImageEnhance.Brightness, ImageEnhance.Contrast, ImageEnhance.Color):
                 image = enhance(image).enhance(random.uniform(1 - self.color_jitter, 1 + self.color_jitter))
-        return dict(image=[image],
+        result = dict(image=[image],
                     state=normalize(values[frame:frame + 1], stats['state']),
                     action=normalize(actions, stats['action']), action_mask=valid,
                     lang=episode['instructions'][np.random.randint(len(episode['instructions']))])
+        if self.cot is not None:
+            annotation = self.cot.sample(self._cot_episode_ids[episode['path']], frame)
+            # Retain the legacy seen-instruction sampling, including its RNG stream.
+            annotation.pop('lang')
+            result.update(annotation)
+        return result
 
 
 def get_vla_dataset(data_cfg, training=True, **kwargs):

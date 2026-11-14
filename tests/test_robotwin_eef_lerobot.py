@@ -151,6 +151,104 @@ def test_seen_sampling_survives_cot_attachment_and_is_reproducible(sources, monk
         RobotwinEEFLeRobotDataset(SimpleNamespace(data_root_dir=cache))
 
 
+@pytest.fixture
+def hdf5_cot_sources(sources):
+    import cv2
+    import h5py
+    from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_dataset import prepare as prepare_hdf5
+    root, cot, cache = sources
+    raw = root.parent / 'raw'
+    for source in map(json.loads, (root/'clean/source_episodes.jsonl').read_text().splitlines()):
+        episode = raw / source['source_task'] / 'aloha-agilex_clean_50'
+        (episode/'data').mkdir(parents=True)
+        (episode/'instructions').mkdir()
+        (episode/'instructions/episode0.json').write_text(Path(source['instruction']).read_text())
+        n = source['length']
+        pose = np.tile([0., 0., 0., .5, .5, .5, .5], (n, 1))
+        pose[:, 0] = np.arange(n)
+        with h5py.File(episode/'data/episode0.hdf5', 'w') as handle:
+            for arm in ('left', 'right'):
+                handle[f'endpose/{arm}_endpose'] = pose
+                handle[f'endpose/{arm}_gripper'] = np.linspace(0, 1, n)
+            for cam in ('head_camera', 'left_camera', 'right_camera'):
+                ok, encoded = cv2.imencode('.jpg', np.full((8,8,3), (180,60,20), np.uint8))
+                assert ok
+                handle[f'observation/{cam}/rgb'] = np.array([encoded.tobytes()]*n, dtype='S1000')
+    prepare_hdf5(raw, cache)
+    return raw, cot, cache
+
+
+def test_hdf5_cot_preserves_legacy_samples_and_matches_source_frames(hdf5_cot_sources, monkeypatch):
+    from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_dataset import RobotwinEEFDataset
+    _, cot, cache = hdf5_cot_sources
+    cfg = dict(data_root_dir=cache, color_jitter=.2, filter_static_segments=True)
+    baseline = RobotwinEEFDataset(SimpleNamespace(**cfg))
+    labelled = RobotwinEEFDataset(SimpleNamespace(**cfg, with_cot=True, cot_root=cot))
+    assert labelled.cot.mapping == {0:7, 1:3}
+    assert labelled.cot.validate() == 3
+    for index in range(len(baseline)):
+        random.seed(42); np.random.seed(42)
+        old = baseline[index]
+        random.seed(42); np.random.seed(42)
+        new = labelled[index]
+        assert new['lang'] == old['lang']
+        for key in ('state', 'action', 'action_mask'):
+            np.testing.assert_array_equal(new[key], old[key])
+        np.testing.assert_array_equal(new['image'][0], old['image'][0])
+        frame = index if index < 3 else index - 3
+        assert new['cot'] == (None if frame == 1 else MAPPED_BBOX)
+        assert new['cot_episode_index'] == (7 if index < 3 else 3)
+    # A static sample can jump to another episode; labels must follow the selected frame.
+    monkeypatch.setattr(labelled, '_is_static', lambda window: window[0] == labelled.episodes[0])
+    monkeypatch.setattr(random, 'randrange', lambda _: 3)
+    assert labelled[0]['cot_episode_index'] == 3
+    assert labelled[0]['cot'] == MAPPED_BBOX
+    mapping_path = cot/'shared/annotations/episode_mapping.parquet'
+    mapping = pd.read_parquet(mapping_path)
+    mapping.loc[0, 'frames'] += 1
+    mapping.to_parquet(mapping_path, index=False)
+    with pytest.raises(ValueError, match='source/length mismatch'):
+        RobotwinEEFDataset(SimpleNamespace(**cfg, with_cot=True, cot_root=cot))
+
+
+def test_hdf5_cot_config_and_guarded_launch(hdf5_cot_sources, tmp_path):
+    from examples.simBenchmarks.Robotwin.train_files import groundingpi_robotwin as runner
+    raw, cot, cache = hdf5_cot_sources
+    args = SimpleNamespace(framework='pi05_eef', raw_data=raw, data_root=cache, dataset_root=None,
+        model=tmp_path/'model', output=tmp_path/'run', batch_size=16, workers=2, steps=50000,
+        color_jitter=.2, filter_static_segments=True, with_cot=False, cot_root=cot,
+        cot_loss_weight=.1, gpus=8, train_port=29861, dry_run=True)
+    baseline = OmegaConf.to_container(runner.config(args), resolve=True)
+    plain_manifest = runner.prepare(args)
+    args.with_cot = True
+    cfg = OmegaConf.to_container(runner.config(args), resolve=True)
+    assert cfg['datasets']['vla_data']['dataset_py'] == 'robotwin_eef'
+    assert 'quaternion_order' not in cfg['datasets']['vla_data']
+    assert cfg['framework'].pop('cot_loss_weight') == .1
+    assert cfg['framework'].pop('cot_training_mode') == 'shared_canvas_v1'
+    assert cfg['framework'].pop('cot_prompt') == COMPOSITE_COT_PROMPT
+    assert cfg['datasets']['vla_data'].pop('with_cot') is True
+    assert cfg['datasets']['vla_data'].pop('cot_root') == str(cot)
+    assert cfg == baseline
+    manifest = runner.prepare(args)
+    assert manifest['cot_root'] == str(cot) and manifest != plain_manifest
+    # An action-only validation cannot authorize training with unchecked CoT labels.
+    assert runner.validation_path(args).name == 'validation_report_pi05_eef_cot.json'
+    with pytest.raises(FileNotFoundError):
+        runner.train(args)
+    write_json(runner.validation_path(args), dict(passed=True, manifest=manifest,
+        model_contract=dict(image_count=1, image_size=[384,320])))
+    write_json(args.model/'config.json', {})
+    runner.train(args)
+    command = (args.output/'launch_command.sh').read_text()
+    assert '--with-cot' in command and '--cot-loss-weight 0.1' in command
+    assert '--cot-root ' + str(cot) in command and '--dataset-root' not in command
+    metadata = cot/'datasets/groundingpi_target_only/meta/cot_contract.json'
+    metadata.write_text(metadata.read_text() + ' ')
+    with pytest.raises(ValueError, match='Run validate'):
+        runner.train(args)
+
+
 def test_seen_cache_tracks_instruction_content_and_mode(sources):
     root, cot, cache = sources
     prepare(root, cache, cot, instruction_source='seen')

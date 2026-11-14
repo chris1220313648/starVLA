@@ -58,7 +58,12 @@ def prepare(args):
                                    args.cot_root if args.with_cot else None,
                                    image_input_mode=getattr(args, 'image_input_mode', 'composite'),
                                    instruction_source=getattr(args, 'instruction_source', 'default'))
-        return prepare_eef(args.raw_data, args.data_root)
+        manifest = prepare_eef(args.raw_data, args.data_root)
+        if getattr(args, 'with_cot', False):
+            from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_lerobot_dataset import source_fingerprint
+            manifest = dict(manifest, cot_root=str(args.cot_root.resolve()),
+                            cot_source_fingerprint=source_fingerprint(args.cot_root, args.cot_root))
+        return manifest
     source, dest = (args.raw_data / 'clean').resolve(), args.data_root.resolve()
     raw = args.raw_data.resolve()
     if dest == raw or dest in raw.parents or raw in dest.parents:
@@ -147,13 +152,16 @@ def config(args):
             cfg.datasets.vla_data.obs_image_size = [240, 320]
             cfg.datasets.vla_data.image_layout = 'head_left_wrist_right_separate'
         cfg.framework.cot_loss_weight = args.cot_loss_weight if args.with_cot else 0.0
-        if args.with_cot:
-            from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_lerobot_dataset import (
-                COMPOSITE_COT_PROMPT, SEPARATE_COT_PROMPT,
-            )
-            separate = cfg.datasets.vla_data.image_input_mode == 'separate'
-            cfg.framework.cot_training_mode = 'separate_head_v1' if separate else 'shared_canvas_v1'
-            cfg.framework.cot_prompt = SEPARATE_COT_PROMPT if separate else COMPOSITE_COT_PROMPT
+    if getattr(args, 'with_cot', False):
+        from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_lerobot_dataset import (
+            COMPOSITE_COT_PROMPT, SEPARATE_COT_PROMPT,
+        )
+        cfg.datasets.vla_data.with_cot = True
+        cfg.datasets.vla_data.cot_root = str(args.cot_root.resolve())
+        cfg.framework.cot_loss_weight = args.cot_loss_weight
+        separate = getattr(args, 'image_input_mode', 'composite') == 'separate'
+        cfg.framework.cot_training_mode = 'separate_head_v1' if separate else 'shared_canvas_v1'
+        cfg.framework.cot_prompt = SEPARATE_COT_PROMPT if separate else COMPOSITE_COT_PROMPT
     history = int(cfg.datasets.vla_data.get('history_frames', 0))
     if history:
         if framework != 'pi05_eef' or getattr(args, 'dataset_root', None) is None or args.image_input_mode != 'composite' or not args.with_cot:
@@ -183,6 +191,8 @@ def validation_path(args):
         if data.get('history_frames', 0):
             return args.data_root / f'validation_report_history{int(data.history_frames)+1}_stride{int(data.history_stride)}.json'
     if framework == 'pi05_eef':
+        if getattr(args, 'with_cot', False) and getattr(args, 'dataset_root', None) is None:
+            return args.data_root / 'validation_report_pi05_eef_cot.json'
         return args.data_root / ('validation_report_pi05_eef_lerobot.json' if getattr(args, 'dataset_root', None) is not None else 'validation_report_pi05_eef.json')
     if framework == 'pi05':
         return args.data_root / f'validation_report_pi05_{size}.json'
@@ -425,11 +435,12 @@ def train(args):
                '--image-input-mode', getattr(args, 'image_input_mode', 'composite'),
                '--framework', getattr(args, 'framework', 'pi_v3')]
     if getattr(args, 'dataset_root', None) is not None:
-        guarded += ['--dataset-root', str(args.dataset_root.resolve()), '--cot-root', str(args.cot_root.resolve()),
-                    '--cot-loss-weight', str(args.cot_loss_weight),
+        guarded += ['--dataset-root', str(args.dataset_root.resolve()),
                     '--instruction-source', getattr(args, 'instruction_source', 'default')]
-        if args.with_cot:
-            guarded.append('--with-cot')
+    if getattr(args, 'dataset_root', None) is not None or getattr(args, 'with_cot', False):
+        guarded += ['--cot-root', str(args.cot_root.resolve()), '--cot-loss-weight', str(args.cot_loss_weight)]
+    if getattr(args, 'with_cot', False):
+        guarded.append('--with-cot')
     if getattr(args, 'config_yaml', None):
         guarded += ['--config-yaml', str(args.config_yaml.resolve())]
     if getattr(args, 'knowledge_insulation', False):
@@ -491,8 +502,8 @@ def main():
     import math
     if args.dataset_root is not None and args.framework != 'pi05_eef':
         parser.error('--dataset-root requires pi05_eef')
-    if args.with_cot and args.dataset_root is None:
-        parser.error('--with-cot requires --dataset-root')
+    if args.with_cot and args.framework != 'pi05_eef':
+        parser.error('--with-cot requires pi05_eef')
     if args.instruction_source == 'seen' and args.dataset_root is None:
         parser.error('--instruction-source seen requires --dataset-root')
     if args.image_input_mode == 'separate' and (args.framework != 'pi05_eef' or args.dataset_root is None):

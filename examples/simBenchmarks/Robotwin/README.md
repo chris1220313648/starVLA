@@ -819,6 +819,34 @@ success or the complete RoboScope evaluation path.
 For a fresh EEF20 run with OpenWAM-matched color jitter and static-window
 resampling, add `--color-jitter 0.2 --filter-static-segments` to
 `run_groundingpi_pi05_eef.sh --output <fresh-experiment-directory>`.
+To add shared-canvas CoT supervision to that same HDF5 pipeline, run:
+
+```bash
+bash examples/simBenchmarks/Robotwin/train_files/run_groundingpi_pi05_eef.sh \
+  --output "playground/Checkpoints/pi05_eef_hdf5_aug_cot01_$(date -u +%Y%m%d_%H%M%S)" \
+  --gpus 0,1,2,3,4,5,6,7 --batch-size 16 --workers 2 --train-port 29861 \
+  --color-jitter 0.2 --filter-static-segments --with-cot --cot-loss-weight 0.1
+```
+
+This keeps the HDF5 RGB decoding, legacy `xyzw` encoding, normalization,
+next-frame action targets, seen-instruction sampling, 50k steps, 1k checkpoint
+interval and original evaluation scheduler. CoT annotations alone are read from
+`--cot-root` (the same default `20261029_v1` annotations as the LeRobot recipe),
+joined by source task/episode and current frame after static resampling. The
+shared prefix includes the composite grounding prompt, and the loss is
+`action_loss + 0.1 * cot_loss`; frames without annotations retain action loss.
+Omit `--with-cot` to run the original action-only baseline.
+
+For HDF5 + CoT training followed automatically by RoboScope cached evaluation, use
+`bash examples/simBenchmarks/Robotwin/train_files/run_groundingpi_pi05_eef_hdf5_cot01_aug.sh`.
+It calls the original EEF launcher with CoT weight 0.1, jitter 0.2, static
+resampling, 8 data workers per rank, batch 16 per GPU, 50k steps and 5k saves.
+Batch size is fixed: OOM stops the run. The 3-step smoke and final checkpoint
+verification must pass before continuing. RoboScope uses 8 evaluation workers,
+one inference replica per GPU and `cache_20261110_170840`, with 50 tasks × 20
+episodes for each suite. `OUTPUT_PATH`, `GPUS`, `TRAIN_PORT` and `CACHE_SOURCE`
+can override the defaults.
+
 For the seen100 RGB CoT recipe (loss weight 0.1), use
 `bash examples/simBenchmarks/Robotwin/train_files/run_groundingpi_pi05_eef_lerobot_rgb_cot01_seen100_aug.sh`.
 It trains for 50k steps on eight GPUs, enables jitter 0.2 and static resampling,

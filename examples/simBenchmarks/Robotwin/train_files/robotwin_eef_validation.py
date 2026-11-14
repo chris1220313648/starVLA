@@ -19,6 +19,11 @@ def validate(args):
         from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_lerobot_dataset import RobotwinEEFLeRobotDataset
         dataset_class = RobotwinEEFLeRobotDataset
     dataset = dataset_class(config(args).datasets.vla_data, training=False)
+    cot_eligible_frames = None
+    if getattr(args, 'with_cot', False) and dataset_class is RobotwinEEFDataset:
+        cot_eligible_frames = dataset.cot.validate()
+        if not cot_eligible_frames:
+            raise ValueError('CoT training requires labelled frames')
     separate = getattr(args, 'image_input_mode', 'composite') == 'separate'
     history_cfg = config(args).datasets.vla_data
     history = int(history_cfg.get('history_frames', 0))
@@ -47,7 +52,7 @@ def validate(args):
     if len(tokens) != expected_images or not tokens or any(token <= 0 for token in tokens) or len(set(tokens)) != 1:
         raise ValueError(f'Expected {expected_images} equally sized image token grids, got {tokens}')
     write_json(validation_path(args), dict(passed=True, manifest=manifest, tasks=counts,
-        sampled_episodes=len(chosen), visual_tokens=tokens,
+        sampled_episodes=len(chosen), visual_tokens=tokens, cot_eligible_frames=cot_eligible_frames,
         model_contract=dict(history=history_contract, image_size=[240, 320] if separate else [384, 320], image_count=expected_images,
                             image_layout='head_left_wrist_right_separate' if separate else 'head_top_wrists_bottom',
                             cot_coordinate_frame=expected_cot_frame if args.with_cot else None,

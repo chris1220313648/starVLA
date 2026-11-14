@@ -294,6 +294,27 @@ def test_pi05_oom_detection_only_retries_cuda_oom():
     assert not pipeline.is_oom('DataLoader worker killed by signal')
 
 
+def test_hdf5_cot_pipeline_forwards_supervision_to_validation(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    from examples.simBenchmarks.Robotwin.train_files import run_groundingpi_pi05_pipeline as pipeline
+    monkeypatch.setattr(pipeline.sys, 'argv', ['pipeline', '--eef', '--with-cot', '--cot-loss-weight', '.1',
+        '--color-jitter', '.2', '--filter-static-segments', '--output', str(tmp_path/'run')])
+    monkeypatch.setattr(pipeline.subprocess, 'run', lambda *a, **k: SimpleNamespace(stdout=''))
+    monkeypatch.setattr(pipeline.tarfile, 'open', lambda *a, **k: nullcontext(SimpleNamespace(add=lambda *a, **k: None)))
+    commands = []
+    def capture(command, **kwargs):
+        commands.append(command)
+        raise RuntimeError('captured validation')
+    monkeypatch.setattr(pipeline.subprocess, 'Popen', capture)
+    with pytest.raises(RuntimeError, match='captured validation'):
+        pipeline.main()
+    command, = commands
+    assert command[2] == 'validate' and '--dataset-root' not in command
+    assert '--with-cot' in command and '--cot-root' in command and '--filter-static-segments' in command
+    assert command[command.index('--cot-loss-weight') + 1] == '0.1'
+    assert command[command.index('--color-jitter') + 1] == '0.2'
+
+
 def test_ki_config_is_opt_in_and_uses_pi05(data):
     data.framework = 'pi05'
     baseline = runner.config(data)

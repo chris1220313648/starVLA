@@ -67,8 +67,8 @@ def main():
     import math
     if args.dataset_root is not None and not args.eef:
         parser.error('--dataset-root requires --eef')
-    if args.with_cot and args.dataset_root is None:
-        parser.error('--with-cot requires --dataset-root')
+    if args.with_cot and not args.eef:
+        parser.error('--with-cot requires --eef')
     if args.instruction_source == 'seen' and args.dataset_root is None:
         parser.error('--instruction-source seen requires --dataset-root')
     if args.image_input_mode == 'separate' and (not args.eef or args.dataset_root is None):
@@ -156,11 +156,12 @@ def main():
         if args.filter_static_segments:
             extra.append('--filter-static-segments')
         if args.dataset_root is not None:
-            extra += ['--dataset-root', str(args.dataset_root), '--cot-root', str(args.cot_root),
-                      '--cot-loss-weight', str(args.cot_loss_weight), '--image-input-mode', args.image_input_mode,
+            extra += ['--dataset-root', str(args.dataset_root),
                       '--instruction-source', args.instruction_source]
-            if args.with_cot:
-                extra.append('--with-cot')
+        if args.dataset_root is not None or args.with_cot:
+            extra += ['--cot-root', str(args.cot_root), '--cot-loss-weight', str(args.cot_loss_weight)]
+        if args.with_cot:
+            extra.append('--with-cot')
         for name in ('raw_data', 'data_root'):
             value = getattr(args, name)
             if value is not None:
