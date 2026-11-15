@@ -13,7 +13,7 @@ import pandas as pd
 from PIL import Image, ImageEnhance
 from torch.utils.data import Dataset
 
-from examples.simBenchmarks.Robotwin.robotwin_eef import EPS, ROTATION_DIMS, compose_image, normalize
+from examples.simBenchmarks.Robotwin.robotwin_eef import EPS, ROTATION_DIMS, compose_image, image_frame_indices, normalize
 from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_dataset import write_json
 
 CAMERAS = ('cam_high', 'cam_left_wrist', 'cam_right_wrist')
@@ -394,13 +394,6 @@ def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite
         return result
 
 
-def image_frame_indices(frame, history_frames=0, history_stride=40):
-    if history_frames == 0:
-        return [frame]
-    return [0] + [frame - offset if frame >= offset else frame
-                  for offset in range((history_frames - 1) * history_stride, -1, -history_stride)]
-
-
 class RobotwinEEFLeRobotDataset(Dataset):
     def __init__(self, data_cfg, training=True):
         self.data_cfg, self.training = data_cfg, training
@@ -420,8 +413,8 @@ class RobotwinEEFLeRobotDataset(Dataset):
             raise ValueError('Invalid augmentation/resampling settings')
         self.history_frames = int(getattr(data_cfg, 'history_frames', 0))
         self.history_stride = int(getattr(data_cfg, 'history_stride', 40))
-        if self.history_frames not in (0, 4) or self.history_stride <= 0:
-            raise ValueError('History requires four window frames and a positive stride')
+        self.history_padding = getattr(data_cfg, 'history_padding', 'current_in_place')
+        image_frame_indices(0, self.history_frames, self.history_stride, self.history_padding)
         if self.history_frames and getattr(data_cfg, 'image_input_mode', 'composite') != 'composite':
             raise ValueError('History requires composite images')
         self.cot = None
@@ -468,7 +461,7 @@ class RobotwinEEFLeRobotDataset(Dataset):
                     window = candidate
                     break
         ep, frame, rows = window
-        indices = image_frame_indices(frame, self.history_frames, self.history_stride)
+        indices = image_frame_indices(frame, self.history_frames, self.history_stride, self.history_padding)
         unique = sorted(set(indices))
         decoded = {cam: get_frames_by_timestamps(ep['videos'][cam]['path'],
                    [ep['videos'][cam]['start'] + step / 50 for step in unique], video_backend='pyav')

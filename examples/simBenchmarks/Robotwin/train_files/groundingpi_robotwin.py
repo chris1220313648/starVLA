@@ -175,13 +175,23 @@ def config(args):
             cfg.framework.cot_prompt = EXTENDED_COMPOSITE_COT_PROMPT
     history = int(cfg.datasets.vla_data.get('history_frames', 0))
     if history:
+        from examples.simBenchmarks.Robotwin.robotwin_eef import image_frame_indices
+
         if framework != 'pi05_eef' or getattr(args, 'dataset_root', None) is None or args.image_input_mode != 'composite' or not args.with_cot:
             raise ValueError('History config requires pi05_eef LeRobot composite CoT')
+        padding = cfg.datasets.vla_data.get('history_padding', 'current_in_place')
+        image_frame_indices(0, history, int(cfg.datasets.vla_data.get('history_stride', 40)), padding)
+        cfg.datasets.vla_data.history_padding = padding
         cfg.framework.cot_training_mode = 'history_canvas_v1'
-        cfg.framework.cot_prompt = (
+        history_prompt = (
             'Five three-view composite images are provided: episode first frame, then '
-            't-120, t-80, t-40, and current t. Unavailable past frames repeat current t. '
-            'Ground objects in the FIFTH (current) image only. ' + COMPOSITE_COT_PROMPT)
+            't-120, t-80, t-40, and current t. Unavailable past frames repeat current t. ')
+        if padding == 'current_at_end':
+            history_prompt = (
+                'Five three-view composite images are provided: episode first frame, followed by '
+                'available frames among t-120, t-80, t-40, and current t in chronological order. '
+                'Repeat current t at the end until there are five images. ')
+        cfg.framework.cot_prompt = history_prompt + 'Ground objects in the FIFTH (current) image only. ' + COMPOSITE_COT_PROMPT
     cfg.trainer.gradient_accumulation_steps = getattr(args, 'gradient_accumulation_steps', 1)
     cfg.trainer.max_train_steps = args.steps
     for name in ('num_warmup_steps', 'health_check_interval', 'save_interval'):
@@ -200,7 +210,8 @@ def validation_path(args):
         from omegaconf import OmegaConf
         data = OmegaConf.load(args.config_yaml).datasets.vla_data
         if data.get('history_frames', 0):
-            return args.data_root / f'validation_report_history{int(data.history_frames)+1}_stride{int(data.history_stride)}.json'
+            suffix = '_current_at_end' if data.get('history_padding') == 'current_at_end' else ''
+            return args.data_root / f'validation_report_history{int(data.history_frames)+1}_stride{int(data.history_stride)}{suffix}.json'
     if framework == 'pi05_eef':
         if getattr(args, 'with_cot', False) and getattr(args, 'dataset_root', None) is None:
             return args.data_root / 'validation_report_pi05_eef_cot.json'
@@ -390,8 +401,10 @@ def train(args):
         raise ValueError('Run validate at the requested image size before preparing a launch')
     history_cfg = config(args).datasets.vla_data
     history = int(history_cfg.get('history_frames', 0))
+    padding = history_cfg.get('history_padding', 'current_in_place')
+    report_padding = 'current' if padding == 'current_in_place' else padding
     expected_count = 5 if history else 3 if separate or getattr(args, 'framework', None) != 'pi05_eef' else 1
-    if history and report.get('model_contract', {}).get('history') != dict(frames=history, stride=int(history_cfg.history_stride), include_first=True, pad='current', cot_target='current'):
+    if history and report.get('model_contract', {}).get('history') != dict(frames=history, stride=int(history_cfg.history_stride), include_first=True, pad=report_padding, cot_target='current'):
         raise ValueError('Run validate with the requested history contract')
     if report.get('model_contract', {}).get('image_count') != expected_count:
         raise ValueError('Run validate with the requested image input mode before preparing a launch')

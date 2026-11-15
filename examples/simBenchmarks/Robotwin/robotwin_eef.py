@@ -8,6 +8,21 @@ ROTATION_DIMS = [*range(3, 9), *range(13, 19)]
 EPS = 1e-6
 
 
+def image_frame_indices(frame, history_frames=0, history_stride=40, history_padding='current_in_place'):
+    """Keep checkpoint-specific padding identical in training and online inference."""
+    if history_padding not in ('current_in_place', 'current_at_end'):
+        raise ValueError(f'Unsupported history_padding: {history_padding}')
+    if history_frames not in (0, 4) or history_stride <= 0:
+        raise ValueError('History requires four window frames and a positive stride')
+    if history_frames == 0:
+        return [frame]
+    window = [frame - offset for offset in range((history_frames - 1) * history_stride, -1, -history_stride)]
+    if history_padding == 'current_at_end':
+        indices = [0] + [step for step in window if step >= 0]
+        return indices + [frame] * (history_frames + 1 - len(indices))
+    return [0] + [step if step >= 0 else frame for step in window]
+
+
 def eef20(left_pose, right_pose, left_gripper, right_gripper, *, quaternion_order='xyzw'):
     if quaternion_order not in ('xyzw', 'wxyz'):
         raise ValueError('Unsupported quaternion_order')

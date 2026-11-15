@@ -801,9 +801,102 @@ def test_new_client_uses_server_wxyz_metadata(monkeypatch):
     (160, [0,40,80,120,160]),
 ])
 def test_history_frame_indices(frame, expected):
-    from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_lerobot_dataset import image_frame_indices
+    from examples.simBenchmarks.Robotwin.robotwin_eef import image_frame_indices
     assert image_frame_indices(frame, 4, 40) == expected
+    assert image_frame_indices(frame, 4, 40, 'current_in_place') == expected
     assert image_frame_indices(frame) == [frame]
+
+
+@pytest.mark.parametrize('frame,expected', [
+    (0, [0,0,0,0,0]), (32, [0,32,32,32,32]), (39, [0,39,39,39,39]),
+    (40, [0,0,40,40,40]), (41, [0,1,41,41,41]), (64, [0,24,64,64,64]),
+    (79, [0,39,79,79,79]), (80, [0,0,40,80,80]), (81, [0,1,41,81,81]),
+    (96, [0,16,56,96,96]), (119, [0,39,79,119,119]),
+    (120, [0,0,40,80,120]), (121, [0,1,41,81,121]),
+    (128, [0,8,48,88,128]), (160, [0,40,80,120,160]),
+])
+def test_history_frame_indices_tail_padding(frame, expected):
+    from examples.simBenchmarks.Robotwin.robotwin_eef import image_frame_indices
+    assert image_frame_indices(frame, 4, 40, 'current_at_end') == expected
+    assert image_frame_indices(frame, history_padding='current_at_end') == [frame]
+
+
+def test_history_padding_rejects_unknown_mode(sources):
+    from examples.simBenchmarks.Robotwin.robotwin_eef import image_frame_indices
+    with pytest.raises(ValueError, match='history_padding'):
+        image_frame_indices(64, 4, 40, 'unknown')
+    root, cot, cache = sources
+    prepare(root, cache)
+    with pytest.raises(ValueError, match='history_padding'):
+        RobotwinEEFLeRobotDataset(SimpleNamespace(data_root_dir=cache, history_padding='unknown'))
+
+
+@pytest.mark.parametrize('padding', [None, 'current_in_place', 'current_at_end', 'unknown'])
+def test_history_config_padding_and_prompt(tmp_path, padding):
+    from examples.simBenchmarks.Robotwin.train_files import groundingpi_robotwin as runner
+    template = OmegaConf.load(runner.HERE / 'groundingpipi05_eef_history5_stride40.yaml')
+    assert template.datasets.vla_data.history_padding == 'current_at_end'
+    if padding is None:
+        del template.datasets.vla_data.history_padding
+    else:
+        template.datasets.vla_data.history_padding = padding
+    config_path = tmp_path / 'template.yaml'
+    OmegaConf.save(template, config_path)
+    args = SimpleNamespace(framework='pi05_eef', config_yaml=config_path,
+                           dataset_root=tmp_path/'data', cot_root=tmp_path/'cot', with_cot=True,
+                           cot_loss_weight=.1, data_root=tmp_path/'cache', raw_data=tmp_path/'raw',
+                           model=tmp_path/'model', output=tmp_path/'run', batch_size=2, workers=0,
+                           steps=3, image_input_mode='composite')
+    if padding == 'unknown':
+        with pytest.raises(ValueError, match='history_padding'):
+            runner.config(args)
+        return
+    cfg = runner.config(args)
+    saved = tmp_path / 'config.yaml'
+    OmegaConf.save(cfg, saved)
+    restored = OmegaConf.load(saved)
+    assert restored.datasets.vla_data.history_padding == (padding or 'current_in_place')
+    if padding == 'current_at_end':
+        assert 'chronological order' in restored.framework.cot_prompt
+        assert 'Repeat current t at the end' in restored.framework.cot_prompt
+    else:
+        assert restored.framework.cot_prompt == (
+            'Five three-view composite images are provided: episode first frame, then '
+            't-120, t-80, t-40, and current t. Unavailable past frames repeat current t. '
+            'Ground objects in the FIFTH (current) image only. ' + COMPOSITE_COT_PROMPT)
+
+
+@pytest.mark.parametrize('padding', [None, 'current_at_end'])
+def test_history_launch_requires_matching_padding_report(sources, padding):
+    from examples.simBenchmarks.Robotwin.train_files import groundingpi_robotwin as runner
+    root, cot, cache = sources
+    template = OmegaConf.load(runner.HERE / 'groundingpipi05_eef_history5_stride40.yaml')
+    if padding is None:
+        del template.datasets.vla_data.history_padding
+    template_path = cache.parent / 'history.yaml'
+    OmegaConf.save(template, template_path)
+    args = SimpleNamespace(framework='pi05_eef', dataset_root=root, cot_root=cot, with_cot=True,
+                           cot_loss_weight=.1, instruction_source='seen', config_yaml=template_path,
+                           data_root=cache, raw_data=cache.parent/'raw', model=cache.parent/'model',
+                           output=cache.parent/'run', batch_size=2, workers=0, steps=3, gpus=1,
+                           train_port=29615, image_size=224, image_input_mode='composite', dry_run=True)
+    manifest = runner.prepare(args)
+    path = runner.validation_path(args)
+    suffix = '_current_at_end' if padding else ''
+    assert path.name == f'validation_report_history5_stride40{suffix}.json'
+    history = dict(frames=4, stride=40, include_first=True, cot_target='current',
+                   pad='current' if padding else 'current_at_end')
+    report = dict(passed=True, manifest=manifest,
+                  model_contract=dict(image_size=[384, 320], image_count=5, history=history))
+    write_json(path, report)
+    with pytest.raises(ValueError, match='requested history contract'):
+        runner.train(args)
+    history['pad'] = 'current_at_end' if padding else 'current'
+    write_json(path, report)
+    write_json(args.model/'config.json', {})
+    runner.train(args)
+    saved = OmegaConf.load(args.output/'launch.yaml')
+    assert saved.datasets.vla_data.history_padding == (padding or 'current_in_place')
 
 
 def test_history_loading_and_shared_color_jitter(sources, monkeypatch):
@@ -852,15 +945,23 @@ def test_shared_annotation_delivery_layout(sources):
     assert dataset[0]['cot'] == MAPPED_BBOX
 
 
-def test_history_decoder_timestamps_and_order(sources, monkeypatch):
+@pytest.mark.parametrize('padding,frame,expected', [
+    ('current_in_place', 64, [0,64,64,24,64]),
+    ('current_at_end', 64, [0,24,64,64,64]),
+    ('current_at_end', 40, [0,0,40,40,40]),
+    ('current_at_end', 96, [0,16,56,96,96]),
+    ('current_at_end', 160, [0,40,80,120,160]),
+])
+def test_history_decoder_timestamps_and_order(sources, monkeypatch, padding, frame, expected):
     from starVLA.dataloader.gr00t_lerobot import video
     root, cot, cache = sources
     prepare(root, cache)
-    dataset = RobotwinEEFLeRobotDataset(SimpleNamespace(data_root_dir=cache, history_frames=4, history_stride=40), training=False)
+    dataset = RobotwinEEFLeRobotDataset(SimpleNamespace(data_root_dir=cache, history_frames=4,
+                                       history_stride=40, history_padding=padding), training=False)
     ep, _, rows = dataset._window(0)
     ep = dict(ep, length=201, sample_length=201)
     rows = pd.concat([rows.iloc[:1]] * 201, ignore_index=True)
-    monkeypatch.setattr(dataset, '_window', lambda index: (ep, 160, rows))
+    monkeypatch.setattr(dataset, '_window', lambda index: (ep, frame, rows))
     requested = []
     def decode(path, timestamps, video_backend):
         start = next(value['start'] for value in ep['videos'].values() if value['path'] == path)
@@ -869,6 +970,6 @@ def test_history_decoder_timestamps_and_order(sources, monkeypatch):
         return np.stack([np.full((24,32,3), step, np.uint8) for step in indices])
     monkeypatch.setattr(video, 'get_frames_by_timestamps', decode)
     row = dataset[0]
-    assert requested == [[0,40,80,120,160]] * 3
-    assert [im.getpixel((100,100))[0] for im in row['image']] == [0,40,80,120,160]
-    assert row['frame_index'] == 160
+    assert requested == [sorted(set(expected))] * 3
+    assert [im.getpixel((100,100))[0] for im in row['image']] == expected
+    assert row['frame_index'] == frame

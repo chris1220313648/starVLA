@@ -49,6 +49,7 @@ datasets:
     max_static_retry: 3
     history_frames: 4
     history_stride: 40
+    history_padding: current_at_end
 trainer:
   max_train_steps: 50000
   num_warmup_steps: 500
