@@ -34,7 +34,7 @@ except ImportError:
 import wandb
 from accelerate import Accelerator, DeepSpeedPlugin
 from accelerate.logging import get_logger
-from accelerate.utils import DistributedType, GradientAccumulationPlugin, set_seed
+from accelerate.utils import DistributedType, set_seed
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -48,13 +48,7 @@ from starVLA.training.trainer_utils.config_tracker import AccessTrackedConfig, w
 from starVLA.training.trainer_utils.trainer_tools import TrainerUtils, build_param_lr_groups, setup_optimizer_and_scheduler, normalize_dotlist_args
 
 deepspeed_plugin = None if os.environ.get("STARVLA_DISABLE_DEEPSPEED") == "1" else DeepSpeedPlugin()
-accelerator = Accelerator(
-    deepspeed_plugin=deepspeed_plugin,
-    gradient_accumulation_plugin=GradientAccumulationPlugin(
-        num_steps=int(os.environ.get("STARVLA_GRAD_ACCUM_STEPS", "1")),
-        sync_each_batch=deepspeed_plugin is not None,
-    ),
-)
+accelerator = Accelerator(deepspeed_plugin=deepspeed_plugin)
 accelerator.print(accelerator.state)
 
 
@@ -66,24 +60,9 @@ def _unwrap_model(accelerator, model):
 
 
 def _get_state_dict(accelerator, model):
-    unwrapped = _unwrap_model(accelerator, model)
-    has_checkpoint_filter = hasattr(unwrapped, "checkpoint_state_dict")
-    if (
-        has_checkpoint_filter
-        and os.environ.get("STARVLA_DISABLE_DEEPSPEED") != "1"
-        and accelerator.distributed_type == DistributedType.DEEPSPEED
-        and accelerator.deepspeed_config["zero_optimization"]["stage"] == 3
-    ):
-        # This is collective: every rank must participate. Gathering only trainable
-        # parameters avoids materializing the frozen 34B backbone on rank zero.
-        state_dict = model._zero3_consolidated_16bit_state_dict(exclude_frozen_parameters=True)
-    elif os.environ.get("STARVLA_DISABLE_DEEPSPEED") == "1":
-        state_dict = _unwrap_model(accelerator, model).state_dict()
-    else:
-        state_dict = accelerator.get_state_dict(model)
-    if state_dict is not None and has_checkpoint_filter:
-        state_dict = unwrapped.checkpoint_state_dict(state_dict)
-    return state_dict
+    if os.environ.get("STARVLA_DISABLE_DEEPSPEED") == "1":
+        return _unwrap_model(accelerator, model).state_dict()
+    return accelerator.get_state_dict(model)
 
 # Sane Defaults
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
@@ -296,22 +275,15 @@ class VLATrainer(TrainerUtils):
 
     def _save_checkpoint(self):
         """Save current training state."""
-        if int(self.config.framework.get('u0', {}).get('sequence_h', 1)) > 1:
-            evidence = dict(step=self.completed_steps, rank=self.accelerator.process_index,
-                            peak_allocated_gib=torch.cuda.max_memory_allocated()/2**30,
-                            peak_reserved_gib=torch.cuda.max_memory_reserved()/2**30)
-            Path(self.config.output_dir, f'memory_rank_{self.accelerator.process_index}.json').write_text(json.dumps(evidence))
-        state_dict = _get_state_dict(self.accelerator, self.model)
         if self.accelerator.is_main_process:
             save_format = getattr(self.config.trainer, "save_format", "pt")
             checkpoint_path = os.path.join(self.checkpoint_dir, f"steps_{self.completed_steps}")
 
+            state_dict = _get_state_dict(self.accelerator, self.model)
             if save_format == "safetensors":
                 from safetensors.torch import save_file
 
-                u0 = self.config.framework.get('u0', {})
-                metadata = {'sequence_contract_sha256': str(u0['sequence_contract_sha256'])} if int(u0.get('sequence_h', 1)) > 1 else None
-                save_file(state_dict, checkpoint_path + "_model.safetensors", metadata=metadata)
+                save_file(state_dict, checkpoint_path + "_model.safetensors")
             elif save_format == "pt":
                 torch.save(state_dict, checkpoint_path + "_pytorch_model.pt")
             else:
@@ -334,11 +306,16 @@ class VLATrainer(TrainerUtils):
         """Record training metrics."""
         rank = dist.get_rank() if dist.is_initialized() else 0
         if self.completed_steps % self.config.trainer.logging_frequency == 0 and rank == 0:
+            engine_step = getattr(self.model, "global_steps", None)
+            if engine_step is not None:
+                metrics["optimizer_step"] = int(engine_step)
             last_lrs = self.lr_scheduler.get_last_lr()
             for i, group in enumerate(self.optimizer.param_groups):
                 group_name = group.get("name", str(i))
                 metrics[f"learning_rate/{group_name}"] = last_lrs[i] if i < len(last_lrs) else last_lrs[-1]
             metrics["epoch"] = round(self.completed_steps / len(self.vla_train_dataloader), 2)
+            with open(Path(self.config.output_dir) / "metrics.jsonl", "a") as handle:
+                handle.write(json.dumps({"step": self.completed_steps, **metrics}) + "\n")
             if getattr(self, "_wandb_enabled", False):
                 try:
                     wandb.log(metrics, step=self.completed_steps)
@@ -367,6 +344,9 @@ class VLATrainer(TrainerUtils):
 
     def train(self):
         """Execute training loop."""
+        # HF from_pretrained leaves the backbone in eval mode. Explicitly switch
+        # every submodule so dropout and gradient checkpointing work in training.
+        self.model.train()
         self._log_training_config()
         self._create_data_iterators()
         progress_bar = tqdm(
@@ -375,6 +355,7 @@ class VLATrainer(TrainerUtils):
             disable=not self.accelerator.is_local_main_process,
         )
 
+        optimizer_started = time.perf_counter()
         while self.completed_steps < self.config.trainer.max_train_steps:
             t_start_data = time.perf_counter()
             batch_vla = self._get_next_batch()
@@ -383,6 +364,11 @@ class VLATrainer(TrainerUtils):
             t_start_model = time.perf_counter()
             step_metrics = self._train_step(batch_vla)
             t_end_model = time.perf_counter()
+
+            # Run optimizer-step callbacks once, rather than once per microbatch.
+            # In particular, completed_steps stays zero during initial accumulation.
+            if not self.accelerator.sync_gradients:
+                continue
 
             if self.accelerator.sync_gradients:
                 progress_bar.update(1)
@@ -396,15 +382,33 @@ class VLATrainer(TrainerUtils):
                     }
                 )
 
-            step_metrics["timing/data"] = t_end_data - t_start_data
-            step_metrics["timing/model"] = t_end_model - t_start_model
-            if not self.accelerator.sync_gradients:
-                continue
-
             if self.completed_steps % self.config.trainer.eval_interval == 0:
                 step_metrics = self.eval_action_model(step_metrics)
 
+            health_interval = self.config.trainer.get('health_check_interval', 0)
+            if health_interval and (self.completed_steps == 1 or self.completed_steps % health_interval == 0):
+                module = self.accelerator.unwrap_model(self.model)
+                health = module.training_health_check()
+                stop = torch.tensor(int(health['stop']), device=self.accelerator.device)
+                if dist.is_initialized():
+                    dist.all_reduce(stop, op=dist.ReduceOp.MAX)
+                if self.accelerator.is_main_process:
+                    with open(Path(self.config.output_dir) / 'health.jsonl', 'a') as handle:
+                        handle.write(json.dumps({'step': self.completed_steps, **health}) + '\n')
+                if stop.item():
+                    self._save_checkpoint()
+                    raise RuntimeError('Action decoder collapsed in two consecutive health checks; stopping')
+
+            step_metrics['timing/optimizer_step'] = time.perf_counter() - optimizer_started
+            peak_fraction = torch.tensor(torch.cuda.max_memory_reserved() / torch.cuda.get_device_properties(self.accelerator.device).total_memory,
+                                         device=self.accelerator.device)
+            if dist.is_initialized():
+                dist.all_reduce(peak_fraction, op=dist.ReduceOp.MAX)
+            step_metrics['memory/peak_fraction'] = peak_fraction.item()
+            step_metrics["timing/data"] = t_end_data - t_start_data
+            step_metrics["timing/model"] = t_end_model - t_start_model
             self._log_metrics(step_metrics)
+            optimizer_started = time.perf_counter()
 
             if self.completed_steps % self.config.trainer.save_interval == 0 and self.completed_steps > 0:
                 self._save_checkpoint()
@@ -446,11 +450,15 @@ class VLATrainer(TrainerUtils):
     def _train_step(self, batch_vla, batch_vlm=None):
         """Execute single training step."""
         with self.accelerator.accumulate(self.model):
+            self.optimizer.zero_grad()
+
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 output_dict = self.model.forward(batch_vla)
                 action_loss = output_dict["action_loss"]
-                total_loss = action_loss
+                total_loss = output_dict.get("total_loss", action_loss)
 
+            if not torch.isfinite(total_loss).all():
+                raise FloatingPointError("Training produced a non-finite loss")
             self.accelerator.backward(total_loss)
 
             if self.config.trainer.gradient_clipping is not None:
@@ -464,30 +472,33 @@ class VLATrainer(TrainerUtils):
             # at min_lr well before max_train_steps is reached.
             if self.accelerator.sync_gradients:
                 self.lr_scheduler.step()
-            self.optimizer.zero_grad()
 
-        return {
-            "action_dit_loss": action_loss.item(),
-            **{k: output_dict[k].detach().item() for k in (
-                'action_ce', 'future_image_ce', 'action_token_count',
-                'future_image_token_count', 'action_accuracy', 'sequence_tokens',
-            ) if k in output_dict},
-            "peak_memory_gib": torch.cuda.max_memory_allocated() / 2**30,
-        }
+        metrics = {"action_dit_loss": action_loss.item()}
+        if "fast_token_loss" in output_dict:
+            metrics.update(fast_token_loss=output_dict["fast_token_loss"].item(), total_loss=total_loss.item())
+        if "cot_loss" in output_dict:
+            metrics.update(cot_loss=output_dict["cot_loss"].item(), cot_samples=output_dict["cot_samples"].item(),
+                           total_loss=total_loss.item())
+        if hasattr(self.model, "get_global_grad_norm"):
+            norm = self.model.get_global_grad_norm()
+            if norm is not None:
+                norm = float(norm)
+                if not np.isfinite(norm):
+                    raise FloatingPointError("Training produced a non-finite gradient norm")
+                metrics["grad_norm"] = norm
+        return metrics
 
     def _finalize_training(self):
         """Training end processing."""
-        state_dict = _get_state_dict(self.accelerator, self.model)
         if self.accelerator.is_main_process:
             save_format = getattr(self.config.trainer, "save_format", "pt")
             final_checkpoint = os.path.join(self.config.output_dir, "final_model")
             os.makedirs(final_checkpoint, exist_ok=True)
+            state_dict = _get_state_dict(self.accelerator, self.model)
             if save_format == "safetensors":
                 from safetensors.torch import save_file
 
-                u0 = self.config.framework.get('u0', {})
-                metadata = {'sequence_contract_sha256': str(u0['sequence_contract_sha256'])} if int(u0.get('sequence_h', 1)) > 1 else None
-                save_file(state_dict, os.path.join(final_checkpoint, "model.safetensors"), metadata=metadata)
+                save_file(state_dict, os.path.join(final_checkpoint, "model.safetensors"))
             elif save_format == "pt":
                 torch.save(state_dict, os.path.join(final_checkpoint, "pytorch_model.pt"))
             else:
@@ -503,13 +514,34 @@ class VLATrainer(TrainerUtils):
         self.accelerator.wait_for_everyone()
 
 
+def configure_gradient_accumulation(cfg, training_accelerator):
+    accumulation = int(cfg.trainer.get("gradient_accumulation_steps", 1))
+    if accumulation < 1:
+        raise ValueError("gradient_accumulation_steps must be positive")
+    training_accelerator.gradient_accumulation_steps = accumulation
+    # This trainer counts optimizer updates and cycles its dataloader indefinitely.
+    training_accelerator.gradient_state.plugin_kwargs["sync_with_dataloader"] = False
+    if training_accelerator.distributed_type == DistributedType.DEEPSPEED:
+        # ZeRO-2 partitions gradients on every microbatch; its no_sync() is invalid.
+        # DeepSpeed itself decides when to update, while Accelerate counts those
+        # same boundaries for logging, checkpoints and LR scheduling.
+        training_accelerator.gradient_state.plugin_kwargs["sync_each_batch"] = True
+
+
 def main(cfg) -> None:
     logger.info("VLA Training :: Warming Up")
 
     cfg = wrap_config(cfg)
     logger.info("✅ Configuration wrapped for access tracking")
 
+    # The Accelerator is created before CLI config loading. Its default is one
+    # microbatch, even when the DeepSpeed JSON specifies a larger accumulation.
+    # Keep optimizer-step counters, callbacks and scheduler timing in agreement.
+    configure_gradient_accumulation(cfg, accelerator)
+
     output_dir = setup_directories(cfg=cfg)
+    if cfg.framework.get("knowledge_insulation", False):
+        set_seed(cfg.seed)
     vla = build_framework(cfg)
     vla_train_dataloader = prepare_data(cfg=cfg, accelerator=accelerator, output_dir=output_dir)
     optimizer, lr_scheduler = setup_optimizer_and_scheduler(model=vla, cfg=cfg)

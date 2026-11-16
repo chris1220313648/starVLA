@@ -36,7 +36,7 @@ def _load_fast_processor(pretrained_path: str = "physical-intelligence/fast"):
     from huggingface_hub import snapshot_download
     import importlib.util
 
-    local_dir = snapshot_download(pretrained_path)
+    local_dir = pretrained_path if os.path.isdir(pretrained_path) else snapshot_download(pretrained_path)
 
     spec = importlib.util.spec_from_file_location(
         "processing_action_tokenizer",
@@ -114,9 +114,9 @@ def get_action_model(config=None):
     Returns:
         ActionModel: Initialized diffusion action head.
     """
-    action_cfg = config.framework.get("action_model", {}) if config is not None else {}
-    tokenizer_path = action_cfg.get("fast_tokenizer_name", "playground/Pretrained_models/fast")
-    action_model = Fast_Action_Tokenizer(fast_tokenizer_name=tokenizer_path)
+    action_model = Fast_Action_Tokenizer(
+        config.framework.action_model.get("fast_tokenizer", "playground/Pretrained_models/fast")
+    )
 
     return action_model
 

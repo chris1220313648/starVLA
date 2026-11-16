@@ -952,7 +952,6 @@ class LeRobotSingleDataset(Dataset):
                                 "chunk_index": int(episode[chunk_col]),
                                 "file_index": int(episode[file_col]),
                             }
-                    print(video_file_indices)
                     episode_meta = {
                         "data/chunk_index": episode["data/chunk_index"],
                         "data/file_index": episode["data/file_index"],
@@ -1317,10 +1316,19 @@ class LeRobotSingleDataset(Dataset):
         elif self._lerobot_version == "v3.0":
             tasks_path = self.dataset_path / LE_ROBOT3_TASKS_FILENAME
             df = pd.read_parquet(tasks_path)
-            df = df.reset_index()  # convert index to a column, typically named 'index'
-            df = df.rename(columns={'index': 'task'})  # rename 'index' column to 'task'
-            df = df[['task_index', 'task']]  # reorder columns
-            return df
+            # v3 exporters store text either as a column or as the index.
+            # Never rename a RangeIndex over an existing task column.
+            if "task" not in df.columns:
+                df = df.rename_axis("task").reset_index()
+            elif "task_index" not in df.columns:
+                df = df.reset_index()
+            if not {"task_index", "task"}.issubset(df.columns):
+                raise ValueError(f"Invalid task table: {tasks_path}")
+            if df["task_index"].duplicated().any() or not df["task"].map(
+                lambda value: isinstance(value, str) and bool(value.strip())
+            ).all():
+                raise ValueError(f"Duplicate task IDs or empty/non-text instructions: {tasks_path}")
+            return df.set_index("task_index")[["task"]]
     def _check_integrity(self):
         """Use the config to check if the keys are valid and detect silent data corruption."""
         ERROR_MSG_HEADER = f"Error occurred in initializing dataset {self.dataset_name}:\n"
@@ -1372,14 +1380,11 @@ class LeRobotSingleDataset(Dataset):
             dict: The data for the step.
         """
         trajectory_id, base_index = self.all_steps[index]
-        return self.get_training_sample(trajectory_id, base_index)
-
-    def get_training_sample(self, trajectory_id, base_index):
         raw_data = self.get_step_data(trajectory_id, base_index)
         data = self.transforms(raw_data)
         return self._pack_sample(data)
 
-    def _pack_sample(self, data: dict, image_codes=None) -> dict:
+    def _pack_sample(self, data: dict) -> dict:
         """Pack transformed modality data into training sample format."""
         state_action_dtype = (
             self.data_cfg.get("state_action_dtype", "float16")
@@ -1402,7 +1407,7 @@ class LeRobotSingleDataset(Dataset):
                 raise ValueError(f"image_size must be an int or a 2-item sequence, got {image_size!r}")
 
         step_images = []
-        for video_key in (self.modality_keys["video"] if image_codes is None else []):
+        for video_key in self.modality_keys["video"]:
             image = data[video_key][0]
             image = Image.fromarray(image).resize(image_size)
             step_images.append(image)
@@ -1419,8 +1424,6 @@ class LeRobotSingleDataset(Dataset):
             "lang": language,
             "robot_tag": self.tag
         }
-        if image_codes is not None:
-            sample["image_codes"] = image_codes
 
         if self.data_cfg is not None and self.data_cfg.get("include_state", False) not in ["False", False]:
             state = []
@@ -1440,7 +1443,7 @@ class LeRobotSingleDataset(Dataset):
 
         return sample
 
-    def get_step_data(self, trajectory_id: int, base_index: int, skip_video: bool = False) -> dict:
+    def get_step_data(self, trajectory_id: int, base_index: int) -> dict:
         """Get the RAW data for a single step in a trajectory. No transforms are applied.
 
         Args:
@@ -1471,8 +1474,6 @@ class LeRobotSingleDataset(Dataset):
         self.curr_traj_data = self.get_trajectory_data(trajectory_id)
         # TODO @JinhuiYE The logic below is poorly implemented. Data reading should be directly based on curr_traj_data.
         for modality in self.modality_keys:
-            if skip_video and modality == "video":
-                continue
             # Get the data corresponding to each key in the modality
             for key in self.modality_keys[modality]:
                 data[key] = self.get_data_by_modality(trajectory_id, modality, key, base_index)
@@ -2402,10 +2403,6 @@ class LeRobotMixtureDataset(Dataset):
         dataset_index = rng.choice(len(self.datasets), p=self.dataset_sampling_weights)
         dataset = self.datasets[dataset_index]
 
-        if hasattr(dataset, 'sample_window'):
-            trajectory_id, base_index = dataset.sample_window(rng)
-            return dataset, trajectory_id, base_index
-
         # Sample trajectory
         trajectory_index = rng.choice(
             len(dataset.trajectory_ids), p=self.trajectory_sampling_weights[dataset_index]
@@ -2464,7 +2461,9 @@ class LeRobotMixtureDataset(Dataset):
                         break
                     index = random.randint(0, len(self) - 1)
                     
-                sample = dataset.get_training_sample(trajectory_id, step)
+                raw_data = dataset.get_step_data(trajectory_id, step)    
+                data = dataset.transforms(raw_data)
+                sample = dataset._pack_sample(data)
                 
                 return sample
                 
