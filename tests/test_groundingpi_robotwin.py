@@ -17,6 +17,18 @@ runner = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(runner)
 
 
+def test_causal_config_only_changes_attention_and_experiment_name():
+    folder = SCRIPT.parent
+    baseline = OmegaConf.to_container(OmegaConf.load(folder / 'groundingpipi05_eef_clean.yaml'))
+    causal = OmegaConf.to_container(OmegaConf.load(folder / 'groundingpipi05_eef_causal.yaml'))
+    assert causal['framework'].pop('vlm_attention_mode') == 'causal'
+    assert causal['framework']['qwenvl']['attn_implementation'] == 'flash_attention_2'
+    assert causal['framework']['qwenvl']['vit_gradient_checkpointing'] is True
+    baseline.pop('run_id')
+    causal.pop('run_id')
+    assert baseline == causal
+
+
 @pytest.fixture
 def data(tmp_path):
     raw, adapter = tmp_path/'raw', tmp_path/'adapter'

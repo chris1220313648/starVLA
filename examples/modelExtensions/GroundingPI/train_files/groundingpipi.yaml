@@ -10,8 +10,9 @@ framework:
   qwenvl:
     backbone: groundingpi
     base_vlm: playground/Pretrained_models/GroundingPI
-    attn_implementation: sdpa
+    attn_implementation: flash_attention_2
     enable_gradient_checkpointing: true
+    vit_gradient_checkpointing: true
     action_vocab_size: 2048
   action_model:
     action_model_type: LayerwiseFM

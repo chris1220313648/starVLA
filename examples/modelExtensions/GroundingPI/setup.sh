@@ -22,6 +22,8 @@ with tarfile.open(archive) as stream:
 (dest.parent / 'transformers_revision.json').write_text(json.dumps(entry, indent=2))
 PY
 "$UV_BIN" pip install --python "$ENV_DIR/bin/python" -r examples/modelExtensions/GroundingPI/requirements.txt -e "$ENV_DIR-sources/transformers" -e .
+"$UV_BIN" pip install --python "$ENV_DIR/bin/python" packaging ninja
+"$UV_BIN" pip install --python "$ENV_DIR/bin/python" --no-build-isolation 'flash-attn==2.7.4.post1'
 PYTORCH3D_NO_EXTENSION=1 "$UV_BIN" pip install --python "$ENV_DIR/bin/python" --no-build-isolation \
     "pytorch3d @ https://github.com/facebookresearch/pytorch3d/archive/33824be3cbc87a7dd1db0f6a9a9de9ac81b2d0ba.zip"
 "$UV_BIN" pip freeze --python "$ENV_DIR/bin/python" > "$ENV_DIR/installed.freeze.txt"

@@ -30,6 +30,8 @@ def main():
     serving_cfg = OmegaConf.load(run / 'config.yaml')
     assert serving_cfg.datasets.vla_data.include_state
     assert serving_cfg.datasets.vla_data.normalize_state_on_server
+    attention_mode = cfg.framework.get('vlm_attention_mode', 'prefix_bidirectional')
+    assert serving_cfg.framework.get('vlm_attention_mode', 'prefix_bidirectional') == attention_mode
     eef = cfg.datasets.vla_data.dataset_py in ('robotwin_eef', 'robotwin_eef_lerobot')
     separate = eef and getattr(cfg.datasets.vla_data, 'image_input_mode', 'composite') == 'separate'
     if eef:
@@ -51,6 +53,8 @@ def main():
                all(im.size == expected_image_size for im in s['image']) for s in samples)
     noise = np.random.default_rng(7).standard_normal((len(samples), int(action_cfg.action_horizon), int(action_cfg.action_dim))).astype(np.float32)
     model = baseframework.from_pretrained(checkpoint).cuda().eval()
+    assert model.vlm_attention_mode == attention_mode
+    assert model.attn_implementation == cfg.framework.qwenvl.attn_implementation
     reference = model.predict_action(samples, noise=noise)['normalized_actions']
     assert reference.shape == noise.shape and np.isfinite(reference).all()
     # Compare identical full/cached paths in FP32 expert/BF16 backbone arithmetic.
@@ -154,6 +158,7 @@ def main():
     if restored.knowledge_insulation:
         assert all(np.isfinite(row['fast_token_loss']) and np.isfinite(row['total_loss']) for row in metrics)
     result = dict(status='passed', checkpoint=str(checkpoint), strict_reload=True,
+                  vlm_attention_mode=attention_mode, attn_implementation=restored.attn_implementation,
                   cot_profile=cfg.framework.get('cot_profile', 'groundingpi_target_only'),
                   samples=len(samples), output_shape=list(actual.shape), knowledge_insulation_gradients=isolation,
                   cot_gradients=cot_gradients,

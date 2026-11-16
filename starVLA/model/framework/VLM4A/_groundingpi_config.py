@@ -12,8 +12,9 @@ def grounding_config(config, name):
             "qwenvl": {
                 "backbone": "groundingpi",
                 "base_vlm": "playground/Pretrained_models/GroundingPI",
-                "attn_implementation": "sdpa",
+                "attn_implementation": "flash_attention_2",
                 "enable_gradient_checkpointing": True,
+                "vit_gradient_checkpointing": True,
                 "action_vocab_size": 2048,
             },
             "action_model": {"action_horizon": 16},

@@ -1,8 +1,9 @@
 """PI05 block attention with a pretrained GroundingPI prefix and an adaRMS expert.
 
-The prefix is bidirectional, cannot see actions, and supplies its native rotated
-K/V at every layer. The action stream attends to prefix + action K/V. Both full
-training and cached inference use the same layer operations below.
+The prefix supplies its native rotated K/V at every layer and cannot see actions.
+Legacy prefixes are bidirectional; causal mode preserves native VLM visibility.
+The action stream attends bidirectionally to prefix + action K/V. Full training
+and cached inference use the same layer operations below.
 """
 from functools import partial
 
@@ -11,6 +12,7 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
+from transformers.modeling_flash_attention_utils import _flash_attention_forward
 from transformers.models.qwen3.modeling_qwen3 import apply_rotary_pos_emb, repeat_kv
 
 from deployment.model_server.tools.image_tools import to_pil_preserve
@@ -50,6 +52,12 @@ class GroundingPIPI05(baseframework):
         self.state_dim = int(cfg.get('state_dim', 8))
         self.num_inference_steps = int(cfg.get('num_inference_steps', 10))
         self.gradient_checkpointing = bool(self.config.framework.qwenvl.enable_gradient_checkpointing)
+        self.vlm_attention_mode = str(self.config.framework.get('vlm_attention_mode', 'prefix_bidirectional'))
+        if self.vlm_attention_mode not in ('causal', 'prefix_bidirectional'):
+            raise ValueError('Unsupported vlm_attention_mode')
+        self.attn_implementation = str(self.config.framework.qwenvl.attn_implementation)
+        if self.vlm_attention_mode == 'causal' and self.attn_implementation not in ('sdpa', 'flash_attention_2'):
+            raise ValueError('Causal PI05 requires sdpa or flash_attention_2')
         self.knowledge_insulation = bool(self.config.framework.get("knowledge_insulation", False))
         self.cot_loss_weight = float(self.config.framework.get('cot_loss_weight', 0.0))
         if not np.isfinite(self.cot_loss_weight) or self.cot_loss_weight < 0:
@@ -192,14 +200,25 @@ class GroundingPIPI05(baseframework):
                                    *self.language_model.rotary_emb(q, positions))
         return q, k, v.transpose(1, 2), gate
 
-    @staticmethod
-    def _attend(q, k, v, valid_keys):
-        # Explicit mask, never causal: block visibility is enforced by the K/V
-        # supplied to each stream. repeat_kv also works on older SDPA versions.
+    def _attend(self, q, k, v, valid_keys, *, causal=False):
+        if self.vlm_attention_mode == 'causal' and self.attn_implementation == 'flash_attention_2':
+            # Actions use unequal Q/KV lengths. Their queries are the final,
+            # unpadded suffix; masked CoT keys are removed by varlen packing.
+            if valid_keys.ndim != 2:
+                raise ValueError('Flash attention requires a 2D valid-key mask')
+            out = _flash_attention_forward(
+                q.transpose(1, 2), k.to(q.dtype).transpose(1, 2), v.to(q.dtype).transpose(1, 2),
+                attention_mask=valid_keys, query_length=q.shape[2], is_causal=causal,
+                dropout=0.0, target_dtype=q.dtype, attn_implementation='flash_attention_2',
+            )
+            return out.flatten(2)
+        attention = valid_keys[:, None, None, :] if valid_keys.ndim == 2 else valid_keys
+        if causal:
+            attention = attention & torch.ones((q.shape[2], k.shape[2]), dtype=torch.bool, device=q.device).tril()
         groups = q.shape[1] // k.shape[1]
         out = F.scaled_dot_product_attention(q, repeat_kv(k.to(q.dtype), groups),
                                              repeat_kv(v.to(q.dtype), groups),
-                                             attn_mask=valid_keys[:, None, None, :] if valid_keys.ndim == 2 else valid_keys, dropout_p=0.0)
+                                             attn_mask=attention, dropout_p=0.0)
         return out.transpose(1, 2).flatten(2)
 
     @staticmethod
@@ -215,7 +234,7 @@ class GroundingPIPI05(baseframework):
         q, k, v, gate = self._qkv(layer, prefix, None, positions, prefix=True)
         # Last prefix output is unused: actions read the pre-attention K/V.
         if index < len(self.language_model.layers) - 1:
-            prefix = self._finish(layer, prefix, self._attend(q, k, v, mask), gate, None)
+            prefix = self._finish(layer, prefix, self._attend(q, k, v, mask, causal=self.vlm_attention_mode == 'causal'), gate, None)
         return prefix, k, v
 
     def _action_layer(self, index, suffix, cond, positions, prefix_k, prefix_v, mask):
@@ -263,12 +282,13 @@ class GroundingPIPI05(baseframework):
     def _ki_layer(self, index, hidden, attention, positions):
         layer = self.language_model.layers[index]
         q, k, v, gate = self._qkv(layer, hidden, None, positions, prefix=True)
-        hidden = self._finish(layer, hidden, self._attend(q, k, v, attention), gate, None)
+        hidden = self._finish(layer, hidden, self._attend(q, k, v, attention, causal=self.vlm_attention_mode == 'causal'), gate, None)
         return hidden, k, v
 
-    @staticmethod
-    def ki_attention(mask, labels):
+    def ki_attention(self, mask, labels):
         prefix = mask & labels.eq(-100)
+        if self.vlm_attention_mode == 'causal':
+            return mask, prefix
         length = mask.shape[1]
         causal = torch.arange(length, device=mask.device)[None, :] <= torch.arange(length, device=mask.device)[:, None]
         # Prefix is bidirectional; teacher-forced answers can never enter prefix.

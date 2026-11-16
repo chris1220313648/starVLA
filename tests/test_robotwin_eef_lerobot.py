@@ -525,11 +525,12 @@ class Interface(nn.Module):
         return BatchFeature(result)
 
 
-@pytest.fixture
-def cot_model(monkeypatch):
+@pytest.fixture(params=['prefix_bidirectional', 'causal'])
+def cot_model(monkeypatch, request):
     torch.manual_seed(42)
     monkeypatch.setattr(pi05,'GroundingPIInterface',Interface)
     return pi05.GroundingPIPI05(OmegaConf.create({'framework':{'cot_loss_weight':1.,
+        'vlm_attention_mode':request.param, 'qwenvl':{'attn_implementation':'sdpa'},
         'cot_training_mode':'shared_canvas_v1','cot_prompt':COMPOSITE_COT_PROMPT,'action_model':{
         'action_horizon':3,'action_dim':2,'state_dim':3,'expert_width':16,'expert_mlp_dim':32,
         'state_representation':'continuous_expert_token'}}}))
@@ -676,7 +677,11 @@ def test_text_causality_and_prefix_isolation(cot_model):
         original,*_=model._ki_layer(0,hidden,attention,positions)
         altered,*_=model._ki_layer(0,changed,attention,positions)
     torch.testing.assert_close(original[:,:4],altered[:,:4],atol=0,rtol=0)
-    assert prefix.sum()==2 and not attention[0,0,:2,2:].any()
+    assert prefix.sum()==2
+    if model.vlm_attention_mode == 'prefix_bidirectional':
+        assert not attention[0,0,:2,2:].any()
+    else:
+        torch.testing.assert_close(attention, mask)
 
 
 def test_shared_checkpoint_contract_and_legacy_inference(cot_model):
@@ -691,6 +696,7 @@ def test_shared_checkpoint_contract_and_legacy_inference(cot_model):
     pi05.GroundingPIPI05(tracked)
     exported=tracked.export_accessed_config()['framework']
     assert exported['cot_training_mode']=='shared_canvas_v1' and exported['cot_prompt']==COMPOSITE_COT_PROMPT
+    assert exported['vlm_attention_mode'] == model.vlm_attention_mode
     legacy=OmegaConf.create(OmegaConf.to_container(model.config))
     del legacy.framework.cot_training_mode
     del legacy.framework.cot_prompt

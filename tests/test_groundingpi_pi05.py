@@ -131,6 +131,85 @@ def test_prefix_matches_native_qwen_layer(model):
     torch.testing.assert_close(actual, native)
 
 
+def test_causal_prefix_matches_native_and_cannot_see_future(model):
+    model.vlm_attention_mode, model.attn_implementation = 'causal', 'sdpa'
+    model.eval()
+    prefix, mask, noise, time = inputs()
+    positions, _ = model._positions(mask)
+    layer = model.language_model.layers[0]
+    layer.self_attn.config._attn_implementation = 'sdpa'
+    allowed = mask[:, None, None, :] & torch.ones(5, 5, dtype=torch.bool).tril()
+    additive = torch.where(allowed, 0.0, float('-inf'))
+    native = layer(prefix, attention_mask=additive,
+                   position_embeddings=model.language_model.rotary_emb(prefix, positions))
+    actual, _, _ = model._prefix_layer(0, prefix, mask, positions)
+    torch.testing.assert_close(actual[mask], native[mask], rtol=1e-5, atol=1e-6)
+    altered = prefix.clone()
+    altered[:, -1] += torch.randn_like(altered[:, -1]) * 10
+    changed, _, _ = model._prefix_layer(0, altered, mask, positions)
+    torch.testing.assert_close(actual[:, :-1], changed[:, :-1], rtol=0, atol=0)
+    baseline = model.velocity(prefix, mask, noise, time)
+    # Both the earlier image region and the final instruction region condition actions.
+    for position in (2, 4):
+        changed_prefix = prefix.clone()
+        changed_prefix[:, position] += torch.randn_like(prefix[:, position]) * 10
+        assert not torch.allclose(baseline, model.velocity(changed_prefix, mask, noise, time))
+    torch.testing.assert_close(baseline, model.velocity(None, mask, noise, time,
+                                                       cache=model.prefix_cache(prefix, mask)))
+
+
+def test_causal_action_attention_reads_future_actions_but_not_answers(model):
+    model.vlm_attention_mode, model.attn_implementation = 'causal', 'sdpa'
+    q = torch.zeros(1, 4, 3, 8)
+    k = torch.zeros(1, 2, 8, 8)
+    v = torch.arange(8.).view(1, 1, 8, 1).expand_as(k).clone()
+    # One padding key, two prefix keys, two answer keys, three action keys.
+    keys = torch.tensor([[False, True, True, False, False, True, True, True]])
+    actual = model._attend(q, k, v, keys)
+    torch.testing.assert_close(actual, torch.full_like(actual, 4.2))
+    v[:, :, 3:5] = 1000
+    torch.testing.assert_close(model._attend(q, k, v, keys), actual)
+    v[:, :, -1] += 5
+    torch.testing.assert_close(model._attend(q, k, v, keys), actual + 1)
+
+
+def test_causal_config_validation_and_legacy_default(model):
+    assert model.vlm_attention_mode == 'prefix_bidirectional'
+    cfg = OmegaConf.create(OmegaConf.to_container(model.config))
+    cfg.framework.vlm_attention_mode = 'invalid'
+    with pytest.raises(ValueError, match='vlm_attention_mode'):
+        pi05.GroundingPIPI05(cfg)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason='Flash Attention requires CUDA')
+@pytest.mark.parametrize('causal', [False, True])
+def test_causal_flash_matches_sdpa_outputs_and_gradients(model, monkeypatch, causal):
+    from unittest.mock import Mock
+    pytest.importorskip('flash_attn')
+    model.vlm_attention_mode, model.attn_implementation = 'causal', 'sdpa'
+    qlen = 7 if causal else 3
+    keys = torch.tensor([[0, 1, 1, 1, 1, 1, 1], [0, 0, 1, 0, 1, 1, 1]], device='cuda', dtype=torch.bool)
+    valid_queries = keys if causal else torch.ones(2, qlen, device='cuda', dtype=torch.bool)
+    tensors = [torch.randn(2, heads, length, 8, device='cuda', dtype=torch.bfloat16, requires_grad=True)
+               for heads, length in ((4, qlen), (2, 7), (2, 7))]
+    expected = model._attend(*tensors, keys, causal=causal)
+    expected[valid_queries].float().square().mean().backward()
+    grads = [tensor.grad.clone() for tensor in tensors]
+    for tensor in tensors:
+        tensor.grad = None
+    model.attn_implementation = 'flash_attention_2'
+    flash = Mock(wraps=pi05._flash_attention_forward)
+    monkeypatch.setattr(pi05, '_flash_attention_forward', flash)
+    monkeypatch.setattr(pi05.F, 'scaled_dot_product_attention', Mock(side_effect=AssertionError('Unexpected SDPA fallback')))
+    actual = model._attend(*tensors, keys, causal=causal)
+    actual[valid_queries].float().square().mean().backward()
+    assert flash.call_args.kwargs['is_causal'] is causal
+    torch.testing.assert_close(actual[valid_queries], expected[valid_queries], rtol=.02, atol=.02)
+    for tensor, grad in zip(tensors, grads):
+        assert tensor.grad.isfinite().all() and tensor.grad.abs().sum() > 0
+        torch.testing.assert_close(tensor.grad, grad, rtol=.02, atol=.02)
+
+
 def test_pi05_training_serving_state_normalization(monkeypatch):
     from deployment.model_server import policy_norm_processor as norm
     stats = {kind: {name: value for name, value in {

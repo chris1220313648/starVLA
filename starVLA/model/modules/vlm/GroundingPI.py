@@ -1,9 +1,18 @@
 """GroundingPI's native multimodal packing behind the StarVLA VLM interface."""
 
+from functools import partial
+
 import torch
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 from transformers import AutoModelForCausalLM, AutoProcessor
 from transformers.feature_extraction_utils import BatchFeature
+
+
+def _vision_block_forward(block, forward, *args, **kwargs):
+    if block.training and torch.is_grad_enabled():
+        return checkpoint(forward, *args, use_reentrant=False, **kwargs)
+    return forward(*args, **kwargs)
 
 
 def expand_image_tokens(prompt, counts, image_token="<|image_pad|>"):
@@ -20,7 +29,7 @@ class GroundingPIInterface(nn.Module):
         cfg = config.framework.qwenvl
         self.model = AutoModelForCausalLM.from_pretrained(
             cfg.base_vlm, trust_remote_code=True, dtype=torch.bfloat16,
-            attn_implementation=cfg.get("attn_implementation", "sdpa"),
+            attn_implementation=cfg.get("attn_implementation", "flash_attention_2"),
         )
         self.processor = AutoProcessor.from_pretrained(cfg.base_vlm, trust_remote_code=True)
         self.processor.tokenizer.padding_side = "left"
@@ -28,6 +37,11 @@ class GroundingPIInterface(nn.Module):
         self.model.config.use_cache = False
         if cfg.get("enable_gradient_checkpointing", True):
             self.model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+        if cfg.get("vit_gradient_checkpointing", True):
+            # MoonViT's plain encoder loop does not honor the HF checkpoint flag.
+            # Wrap forward only, keeping parameter names and checkpoint keys intact.
+            for block in self.model.model.visual.vision_tower.encoder.blocks:
+                block.forward = partial(_vision_block_forward, block, block.forward)
         self.action_token = "<robot_action_query>"
         name = config.framework.name
         fast_supervision = name == "GroundingPIFast" or bool(config.framework.get("knowledge_insulation", False))

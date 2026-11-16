@@ -1,4 +1,5 @@
 """Offline contracts for GroundingPI packing and action-framework integration."""
+from functools import partial
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -7,7 +8,7 @@ import torch
 from omegaconf import OmegaConf
 from torch import nn
 
-from starVLA.model.modules.vlm.GroundingPI import GroundingPIInterface, expand_image_tokens
+from starVLA.model.modules.vlm.GroundingPI import GroundingPIInterface, expand_image_tokens, _vision_block_forward
 
 
 class Tokenizer:
@@ -99,9 +100,70 @@ def test_registration_and_defaults():
         assert FRAMEWORK_REGISTRY[name].__module__ == f"starVLA.model.framework.VLM4A.{name}"
         cfg = grounding_config(None, name)
         assert cfg.framework.qwenvl.backbone == 'groundingpi'
+        assert cfg.framework.qwenvl.attn_implementation == 'flash_attention_2'
+        assert cfg.framework.qwenvl.vit_gradient_checkpointing is True
         assert cfg.framework.action_model.action_horizon == 16
     cfg = grounding_config({'framework': {'action_model': {'future_action_window_size': 31}}}, 'GroundingPIPI')
     assert cfg.framework.action_model.action_horizon == 32
+
+
+@pytest.mark.parametrize('enabled', [True, False])
+def test_vision_checkpointing_is_independent_of_language_checkpointing(monkeypatch, enabled):
+    from starVLA.model.framework.VLM4A._groundingpi_config import grounding_config
+    cfg = grounding_config({'framework': {'qwenvl': {
+        'attn_implementation': 'sdpa', 'enable_gradient_checkpointing': False,
+        'vit_gradient_checkpointing': enabled}}}, 'GroundingPIPI')
+    model = nn.Module()
+    model.config = SimpleNamespace(text_config=SimpleNamespace(hidden_size=4))
+    model.model = nn.Module()
+    model.model.visual = nn.Module()
+    model.model.visual.vision_tower = nn.Module()
+    model.model.visual.vision_tower.encoder = nn.Module()
+    blocks = nn.ModuleList([nn.Sequential(nn.Linear(4, 4), nn.SiLU())])
+    model.model.visual.vision_tower.encoder.blocks = blocks
+    model.gradient_checkpointing_enable = Mock()
+    load = Mock(return_value=model)
+    monkeypatch.setattr('starVLA.model.modules.vlm.GroundingPI.AutoModelForCausalLM.from_pretrained', load)
+    monkeypatch.setattr('starVLA.model.modules.vlm.GroundingPI.AutoProcessor.from_pretrained', Mock(return_value=Processor()))
+    before = set(model.state_dict())
+    iface = GroundingPIInterface(cfg)
+    assert load.call_args.kwargs['attn_implementation'] == 'sdpa'
+    model.gradient_checkpointing_enable.assert_not_called()
+    assert set(model.state_dict()) == before
+    calls = []
+    blocks[0][0].register_forward_pre_hook(lambda *args: calls.append('linear'))
+    # Vision parameters must receive gradients even if image inputs do not.
+    blocks[0](torch.ones(2, 4)).square().sum().backward()
+    assert len(calls) == (2 if enabled else 1)
+    assert blocks[0][0].weight.grad.isfinite().all()
+    assert blocks[0][0].weight.grad.abs().sum() > 0
+    iface.eval()
+    calls.clear()
+    blocks[0](torch.ones(2, 4)).square().sum().backward()
+    assert len(calls) == 1
+
+
+def test_vision_checkpoint_preserves_outputs_gradients_and_state_dict():
+    torch.manual_seed(4)
+    block = nn.Sequential(nn.Linear(4, 8), nn.SiLU(), nn.Dropout(.2), nn.Linear(8, 4))
+    state = {name: value.clone() for name, value in block.state_dict().items()}
+    x = torch.randn(3, 4, requires_grad=True)
+    torch.manual_seed(12)
+    expected = block(x)
+    expected.square().sum().backward()
+    expected_grads = [p.grad.clone() for p in block.parameters()]
+    expected_input_grad = x.grad.clone()
+    block.zero_grad(set_to_none=True)
+    x.grad = None
+    block.forward = partial(_vision_block_forward, block, block.forward)
+    torch.manual_seed(12)
+    actual = block(x)
+    actual.square().sum().backward()
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(x.grad, expected_input_grad)
+    for parameter, grad in zip(block.parameters(), expected_grads):
+        torch.testing.assert_close(parameter.grad, grad)
+    block.load_state_dict(state, strict=True)
 
 
 def test_explicit_backbone_dispatch(monkeypatch):
