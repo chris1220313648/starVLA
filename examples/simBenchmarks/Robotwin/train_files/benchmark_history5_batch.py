@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import resource
 import shutil
 import signal
 import socket
@@ -197,7 +198,7 @@ def ranking(results):
         for b, rows in groups.items()], key=lambda r: r['samples_per_second'], reverse=True)
 
 
-def run_benchmark(output, resume=False):
+def run_benchmark(output, resume=False, batch_size=None):
     from omegaconf import OmegaConf
     import pynvml as nv
     from types import SimpleNamespace
@@ -301,7 +302,9 @@ def run_benchmark(output, resume=False):
         write_json(run/'command.json', dict(command=command, cwd=str(ROOT), env={
             k: env[k] for k in ('CUDA_VISIBLE_DEVICES', 'WANDB_MODE', 'TOKENIZERS_PARALLELISM',
                 'NO_ALBUMENTATIONS_UPDATE', 'OMP_NUM_THREADS', 'MAX_JOBS',
-                'TORCHDYNAMO_DISABLE', 'PYTHONUNBUFFERED', 'PYTHONPATH', 'CUDA_HOME')}))
+                'TORCHDYNAMO_DISABLE', 'PYTHONUNBUFFERED', 'PYTHONPATH', 'CUDA_HOME',
+                'GLOO_SOCKET_IFNAME', 'NCCL_SOCKET_IFNAME', 'NCCL_IB_HCA') if k in env},
+            rlimit_nofile=resource.getrlimit(resource.RLIMIT_NOFILE)))
         save(status='running', batch=batch, repeat=repeat, current_run=str(run))
         print(f'Starting batch={batch}, repeat={repeat}, steps={steps}', flush=True)
         done, errors = threading.Event(), []
@@ -342,6 +345,11 @@ def run_benchmark(output, resume=False):
 
     try:
         save()
+        if batch_size is not None:
+            result = trial(batch_size)
+            save(status='complete' if result['status'] == 'ok' else 'failed',
+                 single_batch=batch_size, benchmark_complete=result['status'] == 'ok')
+            return
         lower, upper = 0, 1
         while trial(upper)['status'] == 'ok':
             lower, upper = upper, upper*2
@@ -409,12 +417,16 @@ if __name__ == '__main__':
     parser.add_argument('--train-worker',type=Path)
     parser.add_argument('--self-test',action='store_true')
     parser.add_argument('--resume',action='store_true')
+    parser.add_argument('--batch-size',type=int,
+                        help='Run only this per-GPU batch for one 200-step trial')
     args=parser.parse_args()
+    if args.batch_size is not None and (args.batch_size < 1 or args.resume):
+        parser.error('--batch-size must be positive and cannot be combined with --resume')
     if args.self_test:
         self_test()
     elif args.train_worker:
         train_worker(args.train_worker)
     elif args.output:
-        run_benchmark(args.output,args.resume)
+        run_benchmark(args.output,args.resume,args.batch_size)
     else:
         parser.error('--output is required')
