@@ -58,7 +58,8 @@ def prepare(args):
                                    args.cot_root if args.with_cot else None,
                                    image_input_mode=getattr(args, 'image_input_mode', 'composite'),
                                    instruction_source=getattr(args, 'instruction_source', 'default'),
-                                   cot_profile=getattr(args, 'cot_profile', 'groundingpi_target_only'))
+                                   cot_profile=getattr(args, 'cot_profile', 'groundingpi_target_only'),
+                                   include_random=getattr(args, 'include_random', False))
         manifest = prepare_eef(args.raw_data, args.data_root)
         if getattr(args, 'with_cot', False):
             from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_lerobot_dataset import source_fingerprint
@@ -148,6 +149,9 @@ def config(args):
         del cfg.datasets.vla_data.raw_data_dir
         cfg.datasets.vla_data.dataset_py = 'robotwin_eef_lerobot'
         cfg.datasets.vla_data.dataset_root = str(args.dataset_root.resolve())
+        if getattr(args, 'include_random', False):
+            cfg.datasets.vla_data.include_random = True
+            cfg.datasets.vla_data.data_mix = 'groundingpi_pi05_robotwin_eef_clean_random'
         cfg.datasets.vla_data.quaternion_order = 'wxyz'
         cfg.datasets.vla_data.with_cot = args.with_cot
         cfg.datasets.vla_data.instruction_source = getattr(args, 'instruction_source', 'default')
@@ -462,6 +466,8 @@ def train(args):
     if getattr(args, 'dataset_root', None) is not None:
         guarded += ['--dataset-root', str(args.dataset_root.resolve()),
                     '--instruction-source', getattr(args, 'instruction_source', 'default')]
+    if getattr(args, 'include_random', False):
+        guarded.append('--include-random')
     if getattr(args, 'dataset_root', None) is not None or getattr(args, 'with_cot', False):
         guarded += ['--cot-root', str(args.cot_root.resolve()), '--cot-loss-weight', str(args.cot_loss_weight)]
     if getattr(args, 'with_cot', False):
@@ -503,6 +509,7 @@ def main():
     parser.add_argument('--health-check-interval', type=int)
     parser.add_argument('--save-interval', type=int)
     parser.add_argument('--dataset-root', type=Path, help='Read EEF20 LeRobot v3 instead of HDF5')
+    parser.add_argument('--include-random', action='store_true', help='Shuffle all clean and random EEF transitions together')
     parser.add_argument('--with-cot', action='store_true')
     parser.add_argument('--cot-profile', choices=('groundingpi_target_only', 'groundingpi_extended'), default='groundingpi_target_only')
     parser.add_argument('--image-input-mode', choices=('composite', 'separate'), default='composite')
@@ -530,6 +537,8 @@ def main():
     import math
     if args.dataset_root is not None and args.framework != 'pi05_eef':
         parser.error('--dataset-root requires pi05_eef')
+    if args.include_random and (args.dataset_root is None or args.with_cot):
+        parser.error('--include-random requires an EEF LeRobot dataset without CoT')
     if args.with_cot and args.framework != 'pi05_eef':
         parser.error('--with-cot requires pi05_eef')
     if args.cot_profile == 'groundingpi_extended' and (not args.with_cot or args.dataset_root is None or args.image_input_mode != 'composite'):
@@ -554,6 +563,8 @@ def main():
                       'lerobot_cot_canvas_v1' if args.with_cot else 'lerobot_v1')
             if args.instruction_source == 'seen':
                 suffix = suffix.removesuffix('_v1') + '_seen100_v1'
+            if args.include_random:
+                suffix = suffix.removesuffix('_v1') + '_clean_random_v1'
             args.data_root = (ROOT / 'playground/Datasets' / ('robotwin_eef20_' + suffix) if args.dataset_root is not None
                               else Path('/share/project/robot-rfm/robot-processed-data/robotwin_eef20_h32_v1'))
     if args.output is None:

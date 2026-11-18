@@ -46,6 +46,7 @@ def main():
     parser.add_argument('--filter-static-segments', action='store_true')
     parser.add_argument('--eef', action='store_true', help='EEF20, continuous expert state, 32 actions, 384x320 composed image')
     parser.add_argument('--dataset-root', type=Path)
+    parser.add_argument('--include-random', action='store_true', help='Train on both clean and random EEF transitions')
     parser.add_argument('--with-cot', action='store_true')
     parser.add_argument('--cot-profile', choices=('groundingpi_target_only', 'groundingpi_extended'), default='groundingpi_target_only')
     parser.add_argument('--image-input-mode', choices=('composite', 'separate'), default='composite')
@@ -72,6 +73,8 @@ def main():
     import math
     if args.dataset_root is not None and not args.eef:
         parser.error('--dataset-root requires --eef')
+    if args.include_random and (args.dataset_root is None or args.with_cot):
+        parser.error('--include-random requires an EEF LeRobot dataset without CoT')
     if args.with_cot and not args.eef:
         parser.error('--with-cot requires --eef')
     if args.cot_profile == 'groundingpi_extended' and (not args.with_cot or args.dataset_root is None or args.image_input_mode != 'composite'):
@@ -166,6 +169,8 @@ def main():
         if args.dataset_root is not None:
             extra += ['--dataset-root', str(args.dataset_root),
                       '--instruction-source', args.instruction_source]
+        if args.include_random:
+            extra.append('--include-random')
         if args.dataset_root is not None or args.with_cot:
             extra += ['--cot-root', str(args.cot_root), '--cot-loss-weight', str(args.cot_loss_weight)]
         if args.with_cot:

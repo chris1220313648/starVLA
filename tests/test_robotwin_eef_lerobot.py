@@ -992,10 +992,10 @@ def test_history_decoder_timestamps_and_order(sources, monkeypatch, padding, fra
     prepare(root, cache)
     dataset = RobotwinEEFLeRobotDataset(SimpleNamespace(data_root_dir=cache, history_frames=4,
                                        history_stride=40, history_padding=padding), training=False)
-    ep, _, rows = dataset._window(0)
+    ep, _, states, actions = dataset._window(0)
     ep = dict(ep, length=201, sample_length=201)
-    rows = pd.concat([rows.iloc[:1]] * 201, ignore_index=True)
-    monkeypatch.setattr(dataset, '_window', lambda index: (ep, frame, rows))
+    monkeypatch.setattr(dataset, '_window', lambda index: (
+        ep, frame, np.repeat(states[:1], 201, axis=0), np.repeat(actions[:1], 201, axis=0)))
     requested = []
     def decode(path, timestamps, video_backend):
         start = next(value['start'] for value in ep['videos'].values() if value['path'] == path)
@@ -1007,3 +1007,47 @@ def test_history_decoder_timestamps_and_order(sources, monkeypatch, padding, fra
     assert requested == [sorted(set(expected))] * 3
     assert [im.getpixel((100,100))[0] for im in row['image']] == expected
     assert row['frame_index'] == frame
+
+
+def test_clean_random_samples_use_source_episode_and_joint_statistics(sources):
+    import shutil
+    root, cot, cache = sources
+    randomized = root / 'random'
+    shutil.copytree(root / 'clean', randomized)
+    table_path = randomized / 'data/chunk-000/file-000.parquet'
+    table = pd.read_parquet(table_path)
+    for col in ('observation.state', 'action'):
+        table[col] = [values + np.eye(1, 20, dtype=np.float32)[0] * 100 for values in table[col]]
+    table.to_parquet(table_path, index=False)
+    sources_path = randomized / 'source_episodes.jsonl'
+    sources_list = [json.loads(line) for line in sources_path.read_text().splitlines()]
+    for source in sources_list:
+        path = randomized / f"instruction{source['episode_index']}.json"
+        write_json(path, {'seen': ['randomized instruction'] * 100})
+        source['instruction'] = str(path)
+    sources_path.write_text('\n'.join(json.dumps(source) for source in sources_list))
+
+    manifest = prepare(root, cache, instruction_source='seen', include_random=True)
+    assert manifest['source_splits'] == ['clean', 'random']
+    assert [(r['source_split'], r['source_episode_index'], r['episode_index']) for r in manifest['episodes']] == [
+        ('clean', 0, 0), ('clean', 1, 1), ('random', 0, 2), ('random', 1, 3)]
+    cfg = SimpleNamespace(data_root_dir=cache, instruction_source='seen', include_random=True, history_frames=4)
+    dataset = RobotwinEEFLeRobotDataset(cfg, training=False)
+    assert len(dataset) == manifest['total_samples'] == 10
+    stats = dataset.stats['robotwin_eef']
+    assert stats['state']['min'][0] == 0 and stats['state']['max'][0] == 112
+    assert stats['state']['mean'][0] == pytest.approx(50 + 39 / 7)
+    last_clean, first_random = dataset[4], dataset[5]
+    assert last_clean['episode_index'] == 1 and last_clean['action_mask'].sum() == 1
+    assert first_random['episode_index'] == 2 and first_random['frame_index'] == 0
+    assert first_random['lang'] == 'randomized instruction' and len(first_random['image']) == 5
+    np.testing.assert_allclose(unnormalize(first_random['state'], stats['state'])[0, 0], 100, atol=1e-5)
+    np.testing.assert_allclose(unnormalize(first_random['action'], stats['action'])[:3, 0], [101, 102, 103], atol=1e-5)
+    assert prepare(root, cache, instruction_source='seen', include_random=True) == manifest
+    with pytest.raises(ValueError, match='source changed'):
+        prepare(root, cache, instruction_source='seen')
+    with pytest.raises(ValueError, match='CoT'):
+        prepare(root, cache, cot, include_random=True)
+    write_json(path, {'seen': ['changed instruction'] * 100})
+    with pytest.raises(ValueError, match='source changed'):
+        prepare(root, cache, instruction_source='seen', include_random=True)
