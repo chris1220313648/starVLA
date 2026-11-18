@@ -74,7 +74,8 @@ def test_labels_cover_only_assistant_and_eos(interface):
     assert (output['labels'][output['attention_mask'] == 0] == -100).all()
 
 
-def test_worker_history_matches_raw_inputs(interface):
+@pytest.mark.parametrize('cot_mode', ['history_canvas_v1', 'legacy'])
+def test_worker_history_matches_raw_inputs(interface, cot_mode):
     from PIL import Image
     from starVLA.model.framework.VLM4A.GroundingPIPI05 import GroundingPIPI05
     from starVLA.model.modules.vlm.GroundingPI import collate_history_images
@@ -84,7 +85,7 @@ def test_worker_history_matches_raw_inputs(interface):
         'pixel_values': torch.tensor([im.getpixel((0, 0)) for im in images]),
         'image_grid_thw': torch.tensor([[1, 2, 2]] * len(images)),
     }
-    model = SimpleNamespace(qwen_vl_interface=interface, cot_training_mode='history_canvas_v1',
+    model = SimpleNamespace(qwen_vl_interface=interface, cot_training_mode=cot_mode, history_frames=4,
                             _prefix_prompts=lambda examples: [e['lang'] for e in examples])
     views = [Image.new('RGB', (320, 384), (i, 0, 0)) for i in range(5)]
     batch = [dict(image=views, lang='move'), dict(image=views[::-1], lang='longer instruction')]

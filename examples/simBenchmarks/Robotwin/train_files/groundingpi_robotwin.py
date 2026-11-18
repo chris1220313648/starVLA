@@ -177,21 +177,22 @@ def config(args):
     if history:
         from examples.simBenchmarks.Robotwin.robotwin_eef import image_frame_indices
 
-        if framework != 'pi05_eef' or getattr(args, 'dataset_root', None) is None or args.image_input_mode != 'composite' or not args.with_cot:
-            raise ValueError('History config requires pi05_eef LeRobot composite CoT')
+        if framework != 'pi05_eef' or getattr(args, 'dataset_root', None) is None or args.image_input_mode != 'composite':
+            raise ValueError('History config requires pi05_eef LeRobot composite images')
         padding = cfg.datasets.vla_data.get('history_padding', 'current_in_place')
         image_frame_indices(0, history, int(cfg.datasets.vla_data.get('history_stride', 40)), padding)
         cfg.datasets.vla_data.history_padding = padding
-        cfg.framework.cot_training_mode = 'history_canvas_v1'
-        history_prompt = (
-            'Five three-view composite images are provided: episode first frame, then '
-            't-120, t-80, t-40, and current t. Unavailable past frames repeat current t. ')
-        if padding == 'current_at_end':
+        if args.with_cot:
+            cfg.framework.cot_training_mode = 'history_canvas_v1'
             history_prompt = (
-                'Five three-view composite images are provided: episode first frame, followed by '
-                'available frames among t-120, t-80, t-40, and current t in chronological order. '
-                'Repeat current t at the end until there are five images. ')
-        cfg.framework.cot_prompt = history_prompt + 'Ground objects in the FIFTH (current) image only. ' + COMPOSITE_COT_PROMPT
+                'Five three-view composite images are provided: episode first frame, then '
+                't-120, t-80, t-40, and current t. Unavailable past frames repeat current t. ')
+            if padding == 'current_at_end':
+                history_prompt = (
+                    'Five three-view composite images are provided: episode first frame, followed by '
+                    'available frames among t-120, t-80, t-40, and current t in chronological order. '
+                    'Repeat current t at the end until there are five images. ')
+            cfg.framework.cot_prompt = history_prompt + 'Ground objects in the FIFTH (current) image only. ' + COMPOSITE_COT_PROMPT
     cfg.trainer.gradient_accumulation_steps = getattr(args, 'gradient_accumulation_steps', 1)
     cfg.trainer.max_train_steps = args.steps
     for name in ('num_warmup_steps', 'health_check_interval', 'save_interval'):
@@ -404,7 +405,7 @@ def train(args):
     padding = history_cfg.get('history_padding', 'current_in_place')
     report_padding = 'current' if padding == 'current_in_place' else padding
     expected_count = 5 if history else 3 if separate or getattr(args, 'framework', None) != 'pi05_eef' else 1
-    if history and report.get('model_contract', {}).get('history') != dict(frames=history, stride=int(history_cfg.history_stride), include_first=True, pad=report_padding, cot_target='current'):
+    if history and report.get('model_contract', {}).get('history') != dict(frames=history, stride=int(history_cfg.history_stride), include_first=True, pad=report_padding, cot_target='current' if args.with_cot else None):
         raise ValueError('Run validate with the requested history contract')
     if report.get('model_contract', {}).get('image_count') != expected_count:
         raise ValueError('Run validate with the requested image input mode before preparing a launch')

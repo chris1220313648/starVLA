@@ -54,8 +54,10 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
             from transformers import AutoProcessor
             from starVLA.model.modules.vlm.GroundingPI import collate_history_images
 
-            if dataset_py != "robotwin_eef_lerobot" or cfg.framework.get("cot_training_mode") != "history_canvas_v1":
-                raise ValueError("preprocess_history_images requires GroundingPI LeRobot history CoT")
+            if (dataset_py != "robotwin_eef_lerobot" or cfg.framework.name != "GroundingPIPI05"
+                    or vla_dataset_cfg.get("history_frames", 0) != 4
+                    or vla_dataset_cfg.get("image_input_mode", "composite") != "composite"):
+                raise ValueError("preprocess_history_images requires GroundingPI LeRobot history composites")
             processor = AutoProcessor.from_pretrained(cfg.framework.qwenvl.base_vlm, trust_remote_code=True)
             collate_fn = partial(collate_history_images, image_processor=processor.image_processor)
             if (vla_dataset_cfg.get("preprocess_history_text", False)

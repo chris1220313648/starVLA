@@ -873,7 +873,8 @@ def test_history_config_padding_and_prompt(tmp_path, padding):
 
 
 @pytest.mark.parametrize('padding', [None, 'current_at_end'])
-def test_history_launch_requires_matching_padding_report(sources, padding):
+@pytest.mark.parametrize('with_cot', [False, True])
+def test_history_launch_requires_matching_padding_report(sources, padding, with_cot):
     from examples.simBenchmarks.Robotwin.train_files import groundingpi_robotwin as runner
     root, cot, cache = sources
     template = OmegaConf.load(runner.HERE / 'groundingpipi05_eef_history5_stride40.yaml')
@@ -881,7 +882,7 @@ def test_history_launch_requires_matching_padding_report(sources, padding):
         del template.datasets.vla_data.history_padding
     template_path = cache.parent / 'history.yaml'
     OmegaConf.save(template, template_path)
-    args = SimpleNamespace(framework='pi05_eef', dataset_root=root, cot_root=cot, with_cot=True,
+    args = SimpleNamespace(framework='pi05_eef', dataset_root=root, cot_root=cot, with_cot=with_cot,
                            cot_loss_weight=.1, instruction_source='seen', config_yaml=template_path,
                            data_root=cache, raw_data=cache.parent/'raw', model=cache.parent/'model',
                            output=cache.parent/'run', batch_size=2, workers=0, steps=3, gpus=1,
@@ -890,7 +891,7 @@ def test_history_launch_requires_matching_padding_report(sources, padding):
     path = runner.validation_path(args)
     suffix = '_current_at_end' if padding else ''
     assert path.name == f'validation_report_history5_stride40{suffix}.json'
-    history = dict(frames=4, stride=40, include_first=True, cot_target='current',
+    history = dict(frames=4, stride=40, include_first=True, cot_target='current' if with_cot else None,
                    pad='current' if padding else 'current_at_end')
     report = dict(passed=True, manifest=manifest,
                   model_contract=dict(image_size=[384, 320], image_count=5, history=history))
@@ -903,6 +904,11 @@ def test_history_launch_requires_matching_padding_report(sources, padding):
     runner.train(args)
     saved = OmegaConf.load(args.output/'launch.yaml')
     assert saved.datasets.vla_data.history_padding == (padding or 'current_in_place')
+    assert saved.datasets.vla_data.with_cot == with_cot
+    if not with_cot:
+        assert saved.datasets.vla_data.cot_root is None
+        assert saved.framework.cot_loss_weight == 0
+        assert 'cot_prompt' not in saved.framework and 'cot_training_mode' not in saved.framework
 
 
 def test_history_loading_and_shared_color_jitter(sources, monkeypatch):
@@ -939,6 +945,28 @@ def test_history_cot_prefix_and_backward(cot_model):
     row['image'] = row['image'][:4]
     with pytest.raises(ValueError, match='5 320x384'):
         cot_model.prepare_prefix([row])
+
+
+def test_history_without_cot_keeps_action_gradients(cot_model):
+    cfg = OmegaConf.create(OmegaConf.to_container(cot_model.config))
+    cfg.datasets.vla_data.history_frames = 4
+    cfg.framework.cot_loss_weight = 0
+    del cfg.framework.cot_training_mode
+    del cfg.framework.cot_prompt
+    model = pi05.GroundingPIPI05(cfg)
+    row = sample(False)
+    del row['cot']
+    row['image'] *= 5
+    assert model._prefix_prompts([row]) == ['Task: pick bottle;\nAction: ']
+    assert isinstance(model.qwen_vl_interface.model.lm_head, nn.Identity)
+    output = shared_output(model, [row])
+    assert set(output) == {'action_loss'} and torch.isfinite(output['action_loss'])
+    output['action_loss'].backward()
+    assert model.language_model.layers[0].self_attn.k_proj.weight.grad.abs().sum() > 0
+    assert model.action_model.action_out_proj.weight.grad.abs().sum() > 0
+    row['image'] = row['image'][:4]
+    with pytest.raises(ValueError, match='5 320x384'):
+        model.prepare_prefix([row])
 
 
 def test_shared_annotation_delivery_layout(sources):

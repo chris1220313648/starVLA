@@ -29,7 +29,7 @@ def validate(args):
     history = int(history_cfg.get('history_frames', 0))
     padding = history_cfg.get('history_padding', 'current_in_place')
     report_padding = 'current' if padding == 'current_in_place' else padding
-    history_contract = dict(frames=history, stride=int(history_cfg.get('history_stride', 40)), include_first=True, pad=report_padding, cot_target='current') if history else None
+    history_contract = dict(frames=history, stride=int(history_cfg.get('history_stride', 40)), include_first=True, pad=report_padding, cot_target='current' if args.with_cot else None) if history else None
     expected_images = 5 if history else 3 if separate else 1
     expected_size = (320, 240) if separate else (320, 384)
     expected_cot_frame = 'head_camera_320x240_v1' if separate else 'composite_320x384_v1'
