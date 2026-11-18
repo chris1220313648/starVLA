@@ -20,7 +20,7 @@ from starVLA.model.framework.base_framework import baseframework
 from starVLA.model.framework.VLM4A._groundingpi_config import grounding_config
 from starVLA.model.framework.VLM4A.PI0 import _norm, _gated_residual
 from starVLA.model.modules.action_model.OpenPI_ActionHead import GemmaDims, OpenPI05ActionHead
-from starVLA.model.modules.vlm.GroundingPI import GroundingPIInterface
+from starVLA.model.modules.vlm.GroundingPI import GroundingPIInterface, groundingpi_task_prompt
 from starVLA.model.modules.action_model.fast_ActionHeader import Fast_Action_Tokenizer
 from starVLA.model.tools import FRAMEWORK_REGISTRY
 
@@ -152,7 +152,7 @@ class GroundingPIPI05(baseframework):
                 raise ValueError('Prefix/expert head dimensions do not match')
 
     def _prefix_prompts(self, examples):
-        prompts = ([f'Task: {str(e["lang"]).strip()};\nAction: ' for e in examples]
+        prompts = ([groundingpi_task_prompt(e["lang"]) + 'Action: ' for e in examples]
                    if self.continuous_state else
                    [state_prompt(e['lang'], e['state'], self.state_dim) for e in examples])
         if self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1'):
@@ -169,8 +169,14 @@ class GroundingPIPI05(baseframework):
                 raise ValueError('Preprocessed history inputs require five views per example')
             image_inputs = dict(pixel_values=torch.cat([e['pixel_values'] for e in examples]),
                                 image_grid_thw=torch.tensor([row for grid in grids for row in grid]))
+            prompts = self._prefix_prompts(examples)
+            if solutions is not None and len(solutions) == len(examples):
+                encoded = [e.get('history_text') for e in examples]
+                if all(row is not None and row[0] == prompt and row[1] == answer
+                       for row, prompt, answer in zip(encoded, prompts, solutions)):
+                    kwargs['worker_text'] = [row[2] for row in encoded]
             return self.qwen_vl_interface.build_inputs_from_patches(
-                image_inputs, [len(grid) for grid in grids], self._prefix_prompts(examples), **kwargs
+                image_inputs, [len(grid) for grid in grids], prompts, **kwargs
             )
         if any(not e['image'] for e in examples):
             raise ValueError('Each example requires images')

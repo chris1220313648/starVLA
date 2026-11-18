@@ -53,7 +53,9 @@ datasets:
     history_stride: 40
     history_padding: current_at_end
     preprocess_history_images: true
+    preprocess_history_text: true
 trainer:
+  gc_freeze_after_steps: 10
   max_train_steps: 50000
   num_warmup_steps: 500
   health_check_interval: 100

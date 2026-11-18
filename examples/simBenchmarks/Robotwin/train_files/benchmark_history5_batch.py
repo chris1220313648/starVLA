@@ -110,7 +110,7 @@ def train_worker(config_path):
     # Hooks are confined to this benchmark process; the production trainer is untouched.
     trainer.VLATrainer._log_metrics = log_metrics
     trainer.VLATrainer._finalize_training = finalize
-    trainer.main(cfg)
+    trainer.main(cfg, dedicated_process=True)
 
 
 def sample_gpus(path, done, errors):

@@ -12,6 +12,7 @@ Conventions:
 
 # Standard Library
 import argparse
+import gc
 import json
 import os
 import time
@@ -352,7 +353,7 @@ class VLATrainer(TrainerUtils):
 
         return batch_vla
 
-    def train(self):
+    def train(self, *, gc_freeze_after_steps=0):
         """Execute training loop."""
         # HF from_pretrained leaves the backbone in eval mode. Explicitly switch
         # every submodule so dropout and gradient checkpointing work in training.
@@ -365,6 +366,7 @@ class VLATrainer(TrainerUtils):
             disable=not self.accelerator.is_local_main_process,
         )
 
+        freeze_step = self.completed_steps + gc_freeze_after_steps if gc_freeze_after_steps > 0 else None
         optimizer_started = time.perf_counter()
         while self.completed_steps < self.config.trainer.max_train_steps:
             t_start_data = time.perf_counter()
@@ -417,6 +419,12 @@ class VLATrainer(TrainerUtils):
 
             if self.completed_steps % self.config.trainer.save_interval == 0 and self.completed_steps > 0:
                 self._save_checkpoint()
+
+            if self.completed_steps == freeze_step and gc.isenabled():
+                # Dedicated training ranks keep the warmed-up heap until process exit.
+                del batch_vla, step_metrics
+                gc.collect()
+                gc.freeze()
 
             if self.completed_steps >= self.config.trainer.max_train_steps:
                 break
@@ -533,7 +541,7 @@ def configure_gradient_accumulation(cfg, training_accelerator):
         training_accelerator.gradient_state.plugin_kwargs["sync_each_batch"] = True
 
 
-def main(cfg) -> None:
+def main(cfg, *, dedicated_process=False) -> None:
     logger.info("VLA Training :: Warming Up")
 
     cfg = wrap_config(cfg)
@@ -561,7 +569,8 @@ def main(cfg) -> None:
     )
 
     trainer.prepare_training()
-    trainer.train()
+    gc_warmup = int(cfg.trainer.get("gc_freeze_after_steps", 0)) if dedicated_process else 0
+    trainer.train(gc_freeze_after_steps=gc_warmup)
 
     logger.info("... and that's all, folks!")
     if dist.is_initialized():
@@ -599,4 +608,4 @@ if __name__ == "__main__":
         print("🔍 Rank 0 waiting for debugger attach on port 10092...")
         debugpy.wait_for_client()
 
-    main(cfg)
+    main(cfg, dedicated_process=True)
