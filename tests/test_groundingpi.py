@@ -74,6 +74,28 @@ def test_labels_cover_only_assistant_and_eos(interface):
     assert (output['labels'][output['attention_mask'] == 0] == -100).all()
 
 
+def test_worker_history_matches_raw_inputs(interface):
+    from PIL import Image
+    from starVLA.model.framework.VLM4A.GroundingPIPI05 import GroundingPIPI05
+    from starVLA.model.modules.vlm.GroundingPI import collate_history_images
+
+    processor = interface.processor.image_processor
+    processor.side_effect = lambda images, **kw: {
+        'pixel_values': torch.tensor([im.getpixel((0, 0)) for im in images]),
+        'image_grid_thw': torch.tensor([[1, 2, 2]] * len(images)),
+    }
+    model = SimpleNamespace(qwen_vl_interface=interface, cot_training_mode='history_canvas_v1',
+                            _prefix_prompts=lambda examples: [e['lang'] for e in examples])
+    views = [Image.new('RGB', (320, 384), (i, 0, 0)) for i in range(5)]
+    batch = [dict(image=views, lang='move'), dict(image=views[::-1], lang='longer instruction')]
+    packed = collate_history_images(batch, image_processor=processor)
+    for solutions in (None, [None, 'bbox']):
+        raw, prepared = (GroundingPIPI05._prefix_inputs(model, rows, solutions) for rows in (batch, packed))
+        assert raw.keys() == prepared.keys()
+        for key in raw:
+            torch.testing.assert_close(raw[key], prepared[key], rtol=0, atol=0)
+
+
 def test_bad_batch_and_grid_fail(interface):
     with pytest.raises(ValueError):
         interface.build_qwenvl_inputs([[1]], [])

@@ -22,6 +22,23 @@ def expand_image_tokens(prompt, counts, image_token="<|image_pad|>"):
     return parts[0] + "".join(image_token * n + tail for n, tail in zip(counts, parts[1:]))
 
 
+def collate_history_images(examples, *, image_processor):
+    """Run the native CPU image processor in the loader workers, after augmentation."""
+    batch = []
+    for example in examples:
+        sample = example.copy()
+        views = sample.pop("image")
+        if len(views) != 5 or any(image.size != (320, 384) for image in views):
+            raise ValueError("Canvas CoT requires 5 320x384 composites per sample")
+        features = image_processor(images=views, return_tensors="pt")
+        sample["pixel_values"] = features["pixel_values"]
+        # The tokenizer needs the small grids on the CPU even after Accelerate
+        # transfers the patch tensors to the device.
+        sample["image_grid_thw"] = features["image_grid_thw"].tolist()
+        batch.append(sample)
+    return batch
+
+
 class GroundingPIInterface(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -75,6 +92,13 @@ class GroundingPIInterface(nn.Module):
             raise ValueError("Images, instructions and solutions must batch-align")
         flat_images = [image for views in images for image in views]
         image_inputs = self.processor.image_processor(images=flat_images, return_tensors="pt") if flat_images else {}
+        return self.build_inputs_from_patches(
+            image_inputs, [len(views) for views in images], instructions, solutions, allow_missing_solutions
+        )
+
+    def build_inputs_from_patches(self, image_inputs, num_views, instructions, solutions=None, allow_missing_solutions=False):
+        if len(num_views) != len(instructions) or (solutions is not None and len(solutions) != len(num_views)):
+            raise ValueError("Images, instructions and solutions must batch-align")
         merge = self.processor.image_processor.merge_size ** 2
         sizes = [int(grid.prod()) for grid in image_inputs.get("image_grid_thw", [])]
         if any(n % merge for n in sizes):
@@ -83,15 +107,15 @@ class GroundingPIInterface(nn.Module):
         texts, prefix_lengths = [], []
         offset = 0
         tokenizer = self.processor.tokenizer
-        for i, (views, instruction) in enumerate(zip(images, instructions)):
+        for i, (n, instruction) in enumerate(zip(num_views, instructions)):
             template = self.config.datasets.vla_data.get("CoT_prompt", "{instruction}")
-            content = [{"type": "image", "image": "provided"} for _ in views]
+            content = [{"type": "image", "image": "provided"} for _ in range(n)]
             content.append({"type": "text", "text": template.replace("{instruction}", instruction)})
             messages = [{"role": "user", "content": content}]
             render_kwargs = dict(tokenize=False, enable_thinking=False)
             prefix = self.processor.apply_chat_template(messages, add_generation_prompt=True, **render_kwargs)
-            view_counts = counts[offset:offset + len(views)]
-            offset += len(views)
+            view_counts = counts[offset:offset + n]
+            offset += n
             prefix = expand_image_tokens(prefix, view_counts)
             if solutions is None:
                 texts.append(prefix)

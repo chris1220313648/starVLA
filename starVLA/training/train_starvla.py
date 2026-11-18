@@ -93,6 +93,8 @@ def prepare_data(cfg, accelerator, output_dir) -> DataLoader:
     vla_train_dataloader = build_dataloader(cfg=cfg, dataset_py=cfg.datasets.vla_data.dataset_py)
 
     accelerator.dataloader_config.dispatch_batches = False
+    if cfg.datasets.vla_data.get('preprocess_history_images', False):
+        accelerator.dataloader_config.non_blocking = True
     if dist.is_initialized():
         dist.barrier()
     return vla_train_dataloader
@@ -304,8 +306,16 @@ class VLATrainer(TrainerUtils):
 
     def _log_metrics(self, metrics):
         """Record training metrics."""
-        rank = dist.get_rank() if dist.is_initialized() else 0
-        if self.completed_steps % self.config.trainer.logging_frequency == 0 and rank == 0:
+        if self.completed_steps % self.config.trainer.logging_frequency:
+            return
+        device = self.accelerator.device
+        peak_fraction = torch.tensor(torch.cuda.max_memory_reserved(device) / torch.cuda.get_device_properties(device).total_memory,
+                                     device=device)
+        if dist.is_initialized():
+            dist.all_reduce(peak_fraction, op=dist.ReduceOp.MAX)
+        if self.accelerator.is_main_process:
+            metrics['memory/peak_fraction'] = peak_fraction
+            metrics = {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in metrics.items()}
             engine_step = getattr(self.model, "global_steps", None)
             if engine_step is not None:
                 metrics["optimizer_step"] = int(engine_step)
@@ -400,11 +410,6 @@ class VLATrainer(TrainerUtils):
                     raise RuntimeError('Action decoder collapsed in two consecutive health checks; stopping')
 
             step_metrics['timing/optimizer_step'] = time.perf_counter() - optimizer_started
-            peak_fraction = torch.tensor(torch.cuda.max_memory_reserved() / torch.cuda.get_device_properties(self.accelerator.device).total_memory,
-                                         device=self.accelerator.device)
-            if dist.is_initialized():
-                dist.all_reduce(peak_fraction, op=dist.ReduceOp.MAX)
-            step_metrics['memory/peak_fraction'] = peak_fraction.item()
             step_metrics["timing/data"] = t_end_data - t_start_data
             step_metrics["timing/model"] = t_end_model - t_start_model
             self._log_metrics(step_metrics)
@@ -473,12 +478,12 @@ class VLATrainer(TrainerUtils):
             if self.accelerator.sync_gradients:
                 self.lr_scheduler.step()
 
-        metrics = {"action_dit_loss": action_loss.item()}
+        metrics = {"action_dit_loss": action_loss.detach()}
         if "fast_token_loss" in output_dict:
-            metrics.update(fast_token_loss=output_dict["fast_token_loss"].item(), total_loss=total_loss.item())
+            metrics.update(fast_token_loss=output_dict["fast_token_loss"].detach(), total_loss=total_loss.detach())
         if "cot_loss" in output_dict:
-            metrics.update(cot_loss=output_dict["cot_loss"].item(), cot_samples=output_dict["cot_samples"].item(),
-                           total_loss=total_loss.item())
+            metrics.update(cot_loss=output_dict["cot_loss"].detach(), cot_samples=output_dict["cot_samples"].detach(),
+                           total_loss=total_loss.detach())
         if hasattr(self.model, "get_global_grad_norm"):
             norm = self.model.get_global_grad_norm()
             if norm is not None:

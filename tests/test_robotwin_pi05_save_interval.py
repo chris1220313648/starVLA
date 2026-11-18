@@ -15,7 +15,7 @@ def test_save_interval_and_smoke(tmp_path, monkeypatch, interval):
     spec.loader.exec_module(pipeline)
     argv = [str(SCRIPT), "--output", str(tmp_path / "run"), "--color-jitter", "0"]
     if interval is not None:
-        argv += ["--save-interval", str(interval)]
+        argv += ["--save-interval", str(interval), "--eef", "--batch-size", "24", "--strict-batch"]
     monkeypatch.setattr(pipeline.sys, "argv", argv)
     monkeypatch.setattr(pipeline.subprocess, "run", lambda *a, **k: SimpleNamespace(stdout=""))
     monkeypatch.setattr(pipeline.os, "killpg", lambda *a: None)
@@ -50,6 +50,8 @@ def test_save_interval_and_smoke(tmp_path, monkeypatch, interval):
         pipeline.main()
     assert commands[0][commands[0].index("--save-interval") + 1] == str(interval or 1000)
     assert commands[1][commands[1].index("--save-interval") + 1] == "3"
+    assert commands[1][commands[1].index("--batch-size") + 1] == ("24" if interval else "16")
+    assert commands[1][commands[1].index("--gradient-accumulation-steps") + 1] == "1"
 
 
 @pytest.mark.parametrize("interval", ["0", "-1"])

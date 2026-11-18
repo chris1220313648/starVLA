@@ -254,6 +254,29 @@ def test_accumulation_callbacks_only_run_after_optimizer_step(monkeypatch):
     assert trainer._save_checkpoint.call_count==1
 
 
+def test_memory_collective_runs_on_non_main_rank_only_at_log_steps(monkeypatch):
+    from unittest.mock import Mock
+    import torch
+    monkeypatch.setenv('STARVLA_DISABLE_DEEPSPEED', '1')
+    from starVLA.training.train_starvla import VLATrainer
+
+    trainer = VLATrainer.__new__(VLATrainer)
+    trainer.config = OmegaConf.create({'trainer': {'logging_frequency': 10}})
+    trainer.accelerator = SimpleNamespace(device=torch.device('cpu'), is_main_process=False)
+    reduce = Mock()
+    monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: True)
+    monkeypatch.setattr(torch.distributed, 'all_reduce', reduce)
+    monkeypatch.setattr(torch.cuda, 'max_memory_reserved', lambda device: 25)
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda device: SimpleNamespace(total_memory=100))
+    trainer.completed_steps = 9
+    trainer._log_metrics({})
+    reduce.assert_not_called()
+    trainer.completed_steps = 10
+    trainer._log_metrics({})
+    reduce.assert_called_once()
+    assert reduce.call_args.args[0].item() == 0.25
+
+
 def test_accelerate_and_deepspeed_accumulation_agree(monkeypatch):
     monkeypatch.setenv('STARVLA_DISABLE_DEEPSPEED','1')
     from accelerate.utils import DistributedType

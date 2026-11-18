@@ -49,6 +49,15 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
             balance_trajectory_weights=vla_dataset_cfg.get("balance_trajectory_weights", False),
         )
         num_workers = int(vla_dataset_cfg.get("num_workers", 4))
+        if vla_dataset_cfg.get("preprocess_history_images", False):
+            from functools import partial
+            from transformers import AutoProcessor
+            from starVLA.model.modules.vlm.GroundingPI import collate_history_images
+
+            if dataset_py != "robotwin_eef_lerobot" or cfg.framework.get("cot_training_mode") != "history_canvas_v1":
+                raise ValueError("preprocess_history_images requires GroundingPI LeRobot history CoT")
+            processor = AutoProcessor.from_pretrained(cfg.framework.qwenvl.base_vlm, trust_remote_code=True)
+            collate_fn = partial(collate_history_images, image_processor=processor.image_processor)
         dataloader_kwargs = {
             "batch_size": cfg.datasets.vla_data.per_device_batch_size,
             "collate_fn": collate_fn,

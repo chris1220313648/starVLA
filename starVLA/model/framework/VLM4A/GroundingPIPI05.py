@@ -134,7 +134,7 @@ class GroundingPIPI05(baseframework):
         self._initial_samples = {k: p.detach().flatten()[:256].float().cpu().clone() for k, p in watched.items()}
         for name, parameter in watched.items():
             def record(grad, name=name):
-                self._gradient_norms[name] = float(grad.detach().float().norm())
+                self._gradient_norms[name] = grad.detach().float().norm()
             parameter.register_hook(record)
 
     @property
@@ -162,6 +162,16 @@ class GroundingPIPI05(baseframework):
     def _prefix_inputs(self, examples, solutions=None):
         if not examples:
             raise ValueError('At least one example is required')
+        kwargs = dict(solutions=solutions, allow_missing_solutions=True) if solutions is not None else {}
+        if 'pixel_values' in examples[0]:
+            grids = [e['image_grid_thw'] for e in examples]
+            if self.cot_training_mode != 'history_canvas_v1' or any(len(grid) != 5 for grid in grids):
+                raise ValueError('Preprocessed history inputs require five views per example')
+            image_inputs = dict(pixel_values=torch.cat([e['pixel_values'] for e in examples]),
+                                image_grid_thw=torch.tensor([row for grid in grids for row in grid]))
+            return self.qwen_vl_interface.build_inputs_from_patches(
+                image_inputs, [len(grid) for grid in grids], self._prefix_prompts(examples), **kwargs
+            )
         if any(not e['image'] for e in examples):
             raise ValueError('Each example requires images')
         images = to_pil_preserve([e['image'] for e in examples])
@@ -172,7 +182,6 @@ class GroundingPIPI05(baseframework):
         elif self.cot_training_mode == 'separate_head_v1':
             if any(len(views) != 3 or any(image.size != (320, 240) for image in views) for views in images):
                 raise ValueError('Separate-view CoT requires three 320x240 images per sample')
-        kwargs = dict(solutions=solutions, allow_missing_solutions=True) if solutions is not None else {}
         return self.qwen_vl_interface.build_qwenvl_inputs(images, self._prefix_prompts(examples), **kwargs)
 
     def prepare_prefix(self, examples):
@@ -453,11 +462,11 @@ class GroundingPIPI05(baseframework):
         for name, parameter in self._watched.items():
             changed = not torch.equal(parameter.detach().flatten()[:256].float().cpu(), self._initial_samples[name])
             self._updated[name] = self._updated.get(name, False) or changed
-        values = list(self._gradient_norms.values())
-        result = {'representative_grad_norms': dict(self._gradient_norms),
+        norms = {name: float(norm) for name, norm in self._gradient_norms.items()}
+        result = {'representative_grad_norms': norms,
                   'representative_parameters_updated': dict(self._updated),
                   'peak_allocated_gib': torch.cuda.max_memory_allocated() / 2**30,
-                  'stop': not all(np.isfinite(v) for v in values)}
+                  'stop': not all(np.isfinite(v) for v in norms.values())}
         if torch.distributed.is_initialized():
             ranks = [None] * torch.distributed.get_world_size()
             torch.distributed.all_gather_object(ranks, result)
