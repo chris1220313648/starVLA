@@ -14,7 +14,7 @@ test ! -e "$OUTPUT_PATH"
 exec "$STARVLA_PYTHON" "$HERE/run_groundingpi_pi05_pipeline.py" \
   --eef --include-random --steps 50000 --batch-size "$BATCH_SIZE" --strict-batch --gpus "$GPUS" \
   --workers 8 --train-port "${TRAIN_PORT:-29659}" --save-interval 5000 \
-  --config-yaml "${CONFIG_YAML:-$HERE/groundingpipi05_eef_history5_stride40_causal.yaml}" --smoke-steps 30 \
+  --config-yaml "${CONFIG_YAML:-$HERE/groundingpipi05_eef_lerobot_history5_stride40_causal_clean_random.yaml}" --smoke-steps 30 \
   --dataset-root "$DATASET_ROOT" --data-root "$DATA_ROOT" \
   --image-input-mode composite --color-jitter 0.2 --filter-static-segments \
   --instruction-source seen --train-only --output "$OUTPUT_PATH"
