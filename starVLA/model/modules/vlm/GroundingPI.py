@@ -1,6 +1,7 @@
 """GroundingPI's native multimodal packing behind the StarVLA VLM interface."""
 
 from functools import partial
+from importlib import import_module
 
 import torch
 from torch import nn
@@ -13,6 +14,40 @@ def _vision_block_forward(block, forward, *args, **kwargs):
     if block.training and torch.is_grad_enabled():
         return checkpoint(forward, *args, use_reentrant=False, **kwargs)
     return forward(*args, **kwargs)
+
+
+class _SharedPositionView(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, weight, resize_graph):
+        positions, resize_weight = resize_graph
+        ctx.save_for_backward(positions, resize_weight)
+        return positions.detach()
+
+    @staticmethod
+    def backward(ctx, grad_positions):
+        positions, resize_weight = ctx.saved_tensors
+        # Each view follows the native resize backward, including its cast to the
+        # weight dtype, before autograd sums contributions in their original order.
+        (grad_weight,) = torch.autograd.grad(
+            positions, resize_weight, grad_positions, retain_graph=True, create_graph=torch.is_grad_enabled()
+        )
+        return grad_weight, None
+
+
+def _shared_vision_positions(module, forward, resize, x, grid_thws):
+    if not (module.training and torch.is_grad_enabled() and module.weight.requires_grad):
+        return forward(x, grid_thws)
+    grids = grid_thws.tolist()
+    if (len(grids) < 2 or grids[0][0] != 1 or module.num_frames < 1 or any(grid != grids[0] for grid in grids)
+            or module.interpolation_mode != "bilinear" or grids[0][1:] == list(module.weight.shape[:2])):
+        return forward(x, grid_thws)
+    # MoonViT uses the same learned spatial grid for every single-frame image.
+    # Differentiate the resize separately for each view; the parameter's hooks
+    # must receive the accumulated gradient only once.
+    weight = module.weight.detach().requires_grad_()
+    positions = resize(weight, interpolation_mode=module.interpolation_mode, shape=tuple(grids[0][1:]))
+    graph = (positions, weight)
+    return x + torch.cat([_SharedPositionView.apply(module.weight, graph) for _ in grids])
 
 
 def expand_image_tokens(prompt, counts, image_token="<|image_pad|>"):
@@ -78,6 +113,11 @@ class GroundingPIInterface(nn.Module):
             # Wrap forward only, keeping parameter names and checkpoint keys intact.
             for block in self.model.model.visual.vision_tower.encoder.blocks:
                 block.forward = partial(_vision_block_forward, block, block.forward)
+        if cfg.get("reuse_vision_position_resize", False):
+            positions = self.model.model.visual.vision_tower.patch_embed.pos_emb
+            resize = getattr(import_module(type(positions).__module__), "get_rope_shape", None)
+            if resize is not None:
+                positions.forward = partial(_shared_vision_positions, positions, positions.forward, resize)
         self.action_token = "<robot_action_query>"
         name = config.framework.name
         fast_supervision = name == "GroundingPIFast" or bool(config.framework.get("knowledge_insulation", False))
