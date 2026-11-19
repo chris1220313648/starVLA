@@ -35,7 +35,7 @@ datasets:
     action_type: eef
     action_mode: abs
     load_all_data_for_training: true
-    per_device_batch_size: 24
+    per_device_batch_size: 32
     obs_image_size:
     - 384
     - 320
