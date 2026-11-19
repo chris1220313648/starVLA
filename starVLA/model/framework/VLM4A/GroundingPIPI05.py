@@ -25,6 +25,42 @@ from starVLA.model.modules.action_model.fast_ActionHeader import Fast_Action_Tok
 from starVLA.model.tools import FRAMEWORK_REGISTRY
 
 
+class _FlashPacking:
+    """Unpadding metadata shared by layers and their checkpoint replay for one batch."""
+
+    def __init__(self, mask, suffix_length=0):
+        from transformers.modeling_flash_attention_utils import _get_unpad_data
+
+        self.dense_queries = suffix_length > 0
+        if self.dense_queries:
+            mask = F.pad(mask, (0, suffix_length), value=True)
+        self.indices, self.cu_keys, longest = _get_unpad_data(mask)
+        self.max_keys = int(longest)
+        if self.dense_queries:
+            self.cu_queries = torch.arange(mask.shape[0] + 1, dtype=torch.int32, device=mask.device) * suffix_length
+            self.max_queries = suffix_length
+        else:
+            self.cu_queries, self.max_queries = self.cu_keys, self.max_keys
+
+    def attend(self, q, k, v, causal):
+        batch, length = q.shape[:2]
+        q = q.flatten(0, 1)
+        q = q.contiguous() if self.dense_queries else q[self.indices]
+        k = k.flatten(0, 1)[self.indices]
+        v = v.flatten(0, 1)[self.indices]
+        out = _flash_attention_forward(
+            q.unsqueeze(0), k.unsqueeze(0), v.unsqueeze(0), attention_mask=None, query_length=length,
+            cu_seq_lens_q=self.cu_queries, cu_seq_lens_k=self.cu_keys,
+            max_length_q=self.max_queries, max_length_k=self.max_keys,
+            is_causal=causal, dropout=0.0, target_dtype=q.dtype, attn_implementation='flash_attention_2',
+        ).squeeze(0)
+        if not self.dense_queries:
+            padded = out.new_zeros((batch * length, *out.shape[1:]))
+            padded[self.indices] = out
+            out = padded
+        return out.reshape(batch, length, -1)
+
+
 def state_prompt(instruction, state, state_dim):
     state = np.asarray(state, dtype=np.float32)
     if state.shape not in ((state_dim,), (1, state_dim)) or not np.isfinite(state).all():
@@ -56,6 +92,7 @@ class GroundingPIPI05(baseframework):
         if self.vlm_attention_mode not in ('causal', 'prefix_bidirectional'):
             raise ValueError('Unsupported vlm_attention_mode')
         self.attn_implementation = str(self.config.framework.qwenvl.attn_implementation)
+        self.reuse_flash_attention_packing = bool(self.config.framework.get('reuse_flash_attention_packing', False))
         if self.vlm_attention_mode == 'causal' and self.attn_implementation not in ('sdpa', 'flash_attention_2'):
             raise ValueError('Causal PI05 requires sdpa or flash_attention_2')
         self.knowledge_insulation = bool(self.config.framework.get("knowledge_insulation", False))
@@ -219,11 +256,13 @@ class GroundingPIPI05(baseframework):
         if self.vlm_attention_mode == 'causal' and self.attn_implementation == 'flash_attention_2':
             # Actions use unequal Q/KV lengths. Their queries are the final,
             # unpadded suffix; masked CoT keys are removed by varlen packing.
+            q, k, v = q.transpose(1, 2), k.to(q.dtype).transpose(1, 2), v.to(q.dtype).transpose(1, 2)
+            if isinstance(valid_keys, _FlashPacking):
+                return valid_keys.attend(q, k, v, causal)
             if valid_keys.ndim != 2:
                 raise ValueError('Flash attention requires a 2D valid-key mask')
             out = _flash_attention_forward(
-                q.transpose(1, 2), k.to(q.dtype).transpose(1, 2), v.to(q.dtype).transpose(1, 2),
-                attention_mask=valid_keys, query_length=q.shape[2], is_causal=causal,
+                q, k, v, attention_mask=valid_keys, query_length=q.shape[1], is_causal=causal,
                 dropout=0.0, target_dtype=q.dtype, attn_implementation='flash_attention_2',
             )
             return out.flatten(2)
@@ -256,12 +295,15 @@ class GroundingPIPI05(baseframework):
         layer = self.action_model.layers[index]
         q, k, v, gate = self._qkv(layer, suffix, cond, positions, prefix=False)
         k, v = torch.cat((prefix_k.to(k.dtype), k), dim=2), torch.cat((prefix_v.to(v.dtype), v), dim=2)
-        valid = torch.cat((mask, torch.ones(suffix.shape[:2], dtype=torch.bool, device=mask.device)), dim=1)
+        valid = mask
+        if not isinstance(mask, _FlashPacking):
+            valid = torch.cat((mask, torch.ones(suffix.shape[:2], dtype=torch.bool, device=mask.device)), dim=1)
         return self._finish(layer, suffix, self._attend(q, k, v, valid), gate, cond)
 
     def _joint_layer(self, index, prefix, suffix, cond, mask, prefix_pos, action_pos):
-        prefix, k, v = self._prefix_layer(index, prefix, mask, prefix_pos)
-        suffix = self._action_layer(index, suffix, cond, action_pos, k, v, mask)
+        prefix_keys, action_keys = mask if isinstance(mask, tuple) else (mask, mask)
+        prefix, k, v = self._prefix_layer(index, prefix, prefix_keys, prefix_pos)
+        suffix = self._action_layer(index, suffix, cond, action_pos, k, v, action_keys)
         return prefix, suffix
 
     def _positions(self, mask):
@@ -272,6 +314,9 @@ class GroundingPIPI05(baseframework):
     def velocity(self, prefix, mask, noisy_actions, time, cache=None, state=None):
         suffix, _, _, cond = self.action_model.embed_action_suffix(state, noisy_actions, time)
         prefix_pos, action_pos = self._positions(mask)
+        if (self.reuse_flash_attention_packing and self.training and cache is None
+                and self.vlm_attention_mode == 'causal' and self.attn_implementation == 'flash_attention_2'):
+            mask = (_FlashPacking(mask), _FlashPacking(mask, suffix.shape[1]))
         for index in range(len(self.action_model.layers)):
             if cache is not None:
                 if self.training and self.gradient_checkpointing:
