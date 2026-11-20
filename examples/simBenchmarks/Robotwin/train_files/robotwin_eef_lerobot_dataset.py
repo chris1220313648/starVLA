@@ -426,6 +426,10 @@ class RobotwinEEFLeRobotDataset(Dataset):
         self.data_cfg, self.training = data_cfg, training
         self.index = json.loads((Path(data_cfg.data_root_dir) / 'index.json').read_text())
         self.episodes = self.index['episodes']
+        self.fps = float(self.index.get('fps', 50))
+        self.stats_key = self.index.get('stats_key', 'robotwin_eef')
+        if self.fps <= 0 or not np.isfinite(self.fps) or float(getattr(data_cfg, 'fps', self.fps)) != self.fps:
+            raise ValueError('Dataset FPS must match the prepared index')
         self.vectors = None
         if bool(getattr(data_cfg, 'include_random', False)) != ('random' in self.index.get('source_splits', [])):
             raise ValueError('Dataset config and prepared EEF source splits disagree')
@@ -483,7 +487,7 @@ class RobotwinEEFLeRobotDataset(Dataset):
 
     def _static(self, window):
         _, frame, states, actions = window
-        stats = self.stats['robotwin_eef']['state']
+        stats = self.stats[self.stats_key]['state']
         scale = np.maximum(np.asarray(stats['max'])-np.asarray(stats['min']), EPS)
         # The final transition target can exceed the observed-state range; do not clip it.
         delta = actions[frame] - states[frame]
@@ -502,7 +506,8 @@ class RobotwinEEFLeRobotDataset(Dataset):
         indices = image_frame_indices(frame, self.history_frames, self.history_stride, self.history_padding)
         unique = sorted(set(indices))
         decoded = {cam: get_frames_by_timestamps(ep['videos'][cam]['path'],
-                   [ep['videos'][cam]['start'] + step / 50 for step in unique], video_backend='pyav')
+                   [ep['videos'][cam]['start'] + min(step, ep['videos'][cam].get('frames', ep['length'])-1) / self.fps
+                    for step in unique], video_backend='pyav')
                    for cam in CAMERAS}
         frames = {step: [Image.fromarray(decoded[cam][i]) for cam in CAMERAS]
                   for i, step in enumerate(unique)}
@@ -520,7 +525,7 @@ class RobotwinEEFLeRobotDataset(Dataset):
         samples = ep.get('sample_length', ep['length']-1)
         valid = positions < samples
         actions = np.stack(actions[np.minimum(positions, samples-1)])
-        stats = self.stats['robotwin_eef']
+        stats = self.stats[self.stats_key]
         result = dict(image=image_sample, state=normalize(states[frame][None], stats['state']),
                       action=normalize(actions, stats['action']), action_mask=valid, lang=ep['instruction'],
                       episode_index=ep['episode_index'], frame_index=frame)

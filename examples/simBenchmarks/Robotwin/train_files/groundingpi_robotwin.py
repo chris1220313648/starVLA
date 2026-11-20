@@ -50,6 +50,9 @@ def metadata_digest(source):
 
 
 def prepare(args):
+    if getattr(args, 'dataset_kind', 'robotwin') == 'robodojo':
+        from examples.simBenchmarks.RoboDojo.train_files.robodojo_eef_lerobot_dataset import prepare as prepare_robodojo
+        return prepare_robodojo(args.dataset_root, args.data_root)
     if getattr(args, 'framework', None) == 'pi05_eef':
         from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_dataset import prepare as prepare_eef
         if getattr(args, 'dataset_root', None) is not None:
@@ -162,6 +165,10 @@ def config(args):
             cfg.datasets.vla_data.obs_image_size = [240, 320]
             cfg.datasets.vla_data.image_layout = 'head_left_wrist_right_separate'
         cfg.framework.cot_loss_weight = args.cot_loss_weight if args.with_cot else 0.0
+        if getattr(args, 'dataset_kind', 'robotwin') == 'robodojo':
+            cfg.datasets.vla_data.dataset_py = 'robodojo_eef_lerobot'
+            cfg.datasets.vla_data.data_mix = 'groundingpi_pi05_robodojo_eef'
+            cfg.datasets.vla_data.fps = 25
     if getattr(args, 'with_cot', False):
         from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_lerobot_dataset import (
             COMPOSITE_COT_PROMPT, SEPARATE_COT_PROMPT,
@@ -466,6 +473,8 @@ def train(args):
     if getattr(args, 'dataset_root', None) is not None:
         guarded += ['--dataset-root', str(args.dataset_root.resolve()),
                     '--instruction-source', getattr(args, 'instruction_source', 'default')]
+    if getattr(args, 'dataset_kind', 'robotwin') != 'robotwin':
+        guarded += ['--dataset-kind', args.dataset_kind]
     if getattr(args, 'include_random', False):
         guarded.append('--include-random')
     if getattr(args, 'dataset_root', None) is not None or getattr(args, 'with_cot', False):
@@ -509,6 +518,7 @@ def main():
     parser.add_argument('--health-check-interval', type=int)
     parser.add_argument('--save-interval', type=int)
     parser.add_argument('--dataset-root', type=Path, help='Read EEF20 LeRobot v3 instead of HDF5')
+    parser.add_argument('--dataset-kind', choices=('robotwin', 'robodojo'), default='robotwin')
     parser.add_argument('--include-random', action='store_true', help='Shuffle all clean and random EEF transitions together')
     parser.add_argument('--with-cot', action='store_true')
     parser.add_argument('--cot-profile', choices=('groundingpi_target_only', 'groundingpi_extended'), default='groundingpi_target_only')
@@ -531,6 +541,14 @@ def main():
     parser.add_argument('--sample-episodes', type=int, default=12)
     parser.add_argument('--dry-run', action='store_true', help='Generate launch artifacts without starting training')
     args = parser.parse_args()
+    if args.dataset_kind == 'robodojo':
+        if (args.framework != 'pi05_eef' or args.dataset_root is None or args.with_cot or
+                args.include_random or args.instruction_source != 'default' or args.image_input_mode != 'composite'):
+            parser.error('RoboDojo requires pi05_eef, --dataset-root, native instructions and no-CoT composite images')
+        if args.data_root == DATA:
+            args.data_root = Path('/share/project/robot-rfm/robot-processed-data/robodojo_eef20_nocot_canvas_v1')
+        if args.output is None:
+            args.output = ROOT / 'playground/Checkpoints' / f'groundingpipi05_robodojo_{time.strftime("%Y%m%d_%H%M%S")}'
     if args.color_jitter is None:
         from omegaconf import OmegaConf
         args.color_jitter = float(OmegaConf.load(args.config_yaml).datasets.vla_data.get('color_jitter', 0.0)) if args.config_yaml else 0.0

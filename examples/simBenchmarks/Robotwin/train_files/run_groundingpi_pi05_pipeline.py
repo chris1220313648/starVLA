@@ -46,6 +46,7 @@ def main():
     parser.add_argument('--filter-static-segments', action='store_true')
     parser.add_argument('--eef', action='store_true', help='EEF20, continuous expert state, 32 actions, 384x320 composed image')
     parser.add_argument('--dataset-root', type=Path)
+    parser.add_argument('--dataset-kind', choices=('robotwin', 'robodojo'), default='robotwin')
     parser.add_argument('--include-random', action='store_true', help='Train on both clean and random EEF transitions')
     parser.add_argument('--with-cot', action='store_true')
     parser.add_argument('--cot-profile', choices=('groundingpi_target_only', 'groundingpi_extended'), default='groundingpi_target_only')
@@ -61,6 +62,10 @@ def main():
     parser.add_argument('--train-port', type=int, default=29615)
     parser.add_argument('--workers', type=int, default=2)
     args = parser.parse_args()
+    if args.dataset_kind == 'robodojo' and (not args.eef or args.dataset_root is None or
+            args.with_cot or args.include_random or args.instruction_source != 'default' or
+            args.image_input_mode != 'composite' or not args.train_only):
+        parser.error('RoboDojo requires --eef, --dataset-root, --train-only, native instructions and no-CoT composite images')
     if args.batch_size < 1:
         parser.error('--batch-size must be positive')
     if args.batch_size & (args.batch_size - 1) and (not args.strict_batch or args.tune_batch):
@@ -107,7 +112,7 @@ def main():
         result = subprocess.run(command, cwd=ROOT, text=True, capture_output=True, check=True)
         (output / filename).write_text(result.stdout)
     with tarfile.open(output / 'source_snapshot.tar.gz', 'w:gz') as archive:
-        for name in ('starVLA', 'examples/simBenchmarks/Robotwin', 'deployment', 'tests'):
+        for name in ('starVLA', 'examples/simBenchmarks/Robotwin', 'examples/simBenchmarks/RoboDojo', 'deployment', 'tests'):
             archive.add(ROOT / name, arcname=name,
                         filter=lambda item: None if '__pycache__' in Path(item.name).parts else item)
     image_size = ([240,320] if args.image_input_mode == 'separate' else
@@ -161,6 +166,8 @@ def main():
 
     def training_command(dest, batch, smoke=False):
         extra = []
+        if args.dataset_kind != 'robotwin':
+            extra += ['--dataset-kind', args.dataset_kind]
         if args.config_yaml:
             extra += ['--config-yaml', str(args.config_yaml.resolve())]
         extra += ['--color-jitter', str(args.color_jitter)]
