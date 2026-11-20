@@ -222,7 +222,8 @@ def test_v3_forward_accepts_three_views_state_tokens_and_14_actions(monkeypatch)
     assert pred.shape==(1,16,14) and np.isfinite(pred).all()
 
 
-def test_accumulation_callbacks_only_run_after_optimizer_step(monkeypatch):
+@pytest.mark.parametrize('gc_after', [0, 1])
+def test_accumulation_callbacks_only_run_after_optimizer_step(monkeypatch, gc_after):
     import torch
     from unittest.mock import Mock
     monkeypatch.setenv('STARVLA_DISABLE_DEEPSPEED','1')
@@ -243,15 +244,46 @@ def test_accumulation_callbacks_only_run_after_optimizer_step(monkeypatch):
         trainer.accelerator.sync_gradients=len(calls)%2==0
         return {'action_dit_loss':1.}
     trainer._train_step=step
+    from starVLA.training import train_starvla
+    collector = Mock()
+    collector.isenabled.return_value = True
+    frozen = []
+    collector.freeze.side_effect = lambda: frozen.append(len(calls))
+    monkeypatch.setattr(train_starvla, 'gc', collector)
     trainer.eval_action_model=Mock(side_effect=lambda metrics:metrics)
     trainer._log_metrics=Mock()
     trainer._save_checkpoint=Mock()
     trainer._finalize_training=Mock()
-    trainer.train()
+    trainer.train(gc_freeze_after_steps=gc_after)
+    assert frozen == ([2] if gc_after else [])
+    assert collector.collect.call_count == len(frozen)
     assert len(calls)==4 and trainer.completed_steps==2
     assert trainer._log_metrics.call_count==2
     assert trainer.eval_action_model.call_count==1
     assert trainer._save_checkpoint.call_count==1
+
+
+def test_memory_collective_runs_on_non_main_rank_only_at_log_steps(monkeypatch):
+    from unittest.mock import Mock
+    import torch
+    monkeypatch.setenv('STARVLA_DISABLE_DEEPSPEED', '1')
+    from starVLA.training.train_starvla import VLATrainer
+
+    trainer = VLATrainer.__new__(VLATrainer)
+    trainer.config = OmegaConf.create({'trainer': {'logging_frequency': 10}})
+    trainer.accelerator = SimpleNamespace(device=torch.device('cpu'), is_main_process=False)
+    reduce = Mock()
+    monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: True)
+    monkeypatch.setattr(torch.distributed, 'all_reduce', reduce)
+    monkeypatch.setattr(torch.cuda, 'max_memory_reserved', lambda device: 25)
+    monkeypatch.setattr(torch.cuda, 'get_device_properties', lambda device: SimpleNamespace(total_memory=100))
+    trainer.completed_steps = 9
+    trainer._log_metrics({})
+    reduce.assert_not_called()
+    trainer.completed_steps = 10
+    trainer._log_metrics({})
+    reduce.assert_called_once()
+    assert reduce.call_args.args[0].item() == 0.25
 
 
 def test_accelerate_and_deepspeed_accumulation_agree(monkeypatch):

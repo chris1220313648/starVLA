@@ -37,7 +37,7 @@ def main():
     parser.add_argument('--gpus', default='0,1,2,3,4,5,6,7')
     parser.add_argument('--steps', type=int, default=10000)
     parser.add_argument('--save-interval', type=int, default=1000)
-    parser.add_argument('--batch-size', type=int, choices=(1,2,4,8,16), default=16)
+    parser.add_argument('--batch-size', type=int, default=16)
     parser.add_argument('--config-yaml', type=Path)
     parser.add_argument('--tune-batch', action='store_true', help='Benchmark all fitting microbatches at fixed effective batch')
     parser.add_argument('--strict-batch', action='store_true', help='Stop on OOM instead of reducing the microbatch')
@@ -46,6 +46,7 @@ def main():
     parser.add_argument('--filter-static-segments', action='store_true')
     parser.add_argument('--eef', action='store_true', help='EEF20, continuous expert state, 32 actions, 384x320 composed image')
     parser.add_argument('--dataset-root', type=Path)
+    parser.add_argument('--include-random', action='store_true', help='Train on both clean and random EEF transitions')
     parser.add_argument('--with-cot', action='store_true')
     parser.add_argument('--cot-profile', choices=('groundingpi_target_only', 'groundingpi_extended'), default='groundingpi_target_only')
     parser.add_argument('--image-input-mode', choices=('composite', 'separate'), default='composite')
@@ -60,6 +61,10 @@ def main():
     parser.add_argument('--train-port', type=int, default=29615)
     parser.add_argument('--workers', type=int, default=2)
     args = parser.parse_args()
+    if args.batch_size < 1:
+        parser.error('--batch-size must be positive')
+    if args.batch_size & (args.batch_size - 1) and (not args.strict_batch or args.tune_batch):
+        parser.error('Non-power-of-two batch sizes require --strict-batch without --tune-batch')
     if args.color_jitter is None:
         from omegaconf import OmegaConf
         args.color_jitter = float(OmegaConf.load(args.config_yaml).datasets.vla_data.get('color_jitter', 0.0)) if args.config_yaml else 0.0
@@ -68,6 +73,8 @@ def main():
     import math
     if args.dataset_root is not None and not args.eef:
         parser.error('--dataset-root requires --eef')
+    if args.include_random and (args.dataset_root is None or args.with_cot):
+        parser.error('--include-random requires an EEF LeRobot dataset without CoT')
     if args.with_cot and not args.eef:
         parser.error('--with-cot requires --eef')
     if args.cot_profile == 'groundingpi_extended' and (not args.with_cot or args.dataset_root is None or args.image_input_mode != 'composite'):
@@ -162,6 +169,8 @@ def main():
         if args.dataset_root is not None:
             extra += ['--dataset-root', str(args.dataset_root),
                       '--instruction-source', args.instruction_source]
+        if args.include_random:
+            extra.append('--include-random')
         if args.dataset_root is not None or args.with_cot:
             extra += ['--cot-root', str(args.cot_root), '--cot-loss-weight', str(args.cot_loss_weight)]
         if args.with_cot:

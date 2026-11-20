@@ -32,7 +32,7 @@ datasets:
     action_type: eef
     action_mode: abs
     load_all_data_for_training: true
-    per_device_batch_size: 16
+    per_device_batch_size: 24
     obs_image_size:
     - 384
     - 320
@@ -52,7 +52,10 @@ datasets:
     history_frames: 4
     history_stride: 40
     history_padding: current_at_end
+    preprocess_history_images: true
+    preprocess_history_text: true
 trainer:
+  gc_freeze_after_steps: 10
   max_train_steps: 50000
   num_warmup_steps: 500
   health_check_interval: 100

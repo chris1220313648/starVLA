@@ -1,6 +1,8 @@
 """Read EEF20 LeRobot v3 and attach optional source-aligned grounding labels."""
 import bisect
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 import fcntl
 import hashlib
 import json
@@ -271,9 +273,10 @@ def source_fingerprint(root, cot_root, image_input_mode='composite', instruction
         digest.update(EXTENDED_COMPOSITE_COT_PROMPT.encode())
     if instruction_paths:
         digest.update(b'instruction_source=seen100_v1')
-        for path in instruction_paths:
-            digest.update(str(path).encode())
-            digest.update(path.read_bytes())
+        with ThreadPoolExecutor(max_workers=16) as pool:
+            for path, content in zip(instruction_paths, pool.map(Path.read_bytes, instruction_paths)):
+                digest.update(str(path).encode())
+                digest.update(content)
     if cot_root is not None:
         digest.update(('composite_320x384_v1' if image_input_mode == 'composite' else 'head_camera_320x240_v1').encode())
     for path in paths:
@@ -283,17 +286,7 @@ def source_fingerprint(root, cot_root, image_input_mode='composite', instruction
     return digest.hexdigest()
 
 
-def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite', instruction_source='default', cot_profile='groundingpi_target_only'):
-    if cot_profile not in COT_PROFILES or (cot_profile == 'groundingpi_extended' and (cot_root is None or image_input_mode != 'composite')):
-        raise ValueError('Extended CoT requires annotations and composite images; unsupported CoT profile or input mode')
-    if instruction_source not in ('default', 'seen'):
-        raise ValueError(f'Unsupported instruction_source: {instruction_source}')
-    if image_input_mode not in ('composite', 'separate'):
-        raise ValueError(f'Unsupported image_input_mode: {image_input_mode}')
-    root, cache = (Path(dataset_root) / 'clean').resolve(), Path(cache_root).resolve()
-    protected = [root.parent] + ([Path(cot_root).resolve()] if cot_root is not None else [])
-    if any(cache == p or p in cache.parents or cache in p.parents for p in protected):
-        raise ValueError('Source datasets and writable cache must be separate')
+def _index_split(root, sources, instruction_source, rows, moments, vectors):
     info = json.loads((root / 'meta/info.json').read_text())
     if info['codebase_version'] != 'v3.0' or info['fps'] != 50:
         raise ValueError('Expected EEF LeRobot v3 at 50 FPS')
@@ -303,71 +296,104 @@ def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite
         feature = info['features'][key]
         if feature['shape'] != [20] or feature.get('names') not in (expected_names, [expected_names]):
             raise ValueError(f'Expected left/right EEF20 column order: {key}')
-    sources = [json.loads(line) for line in (root / 'source_episodes.jsonl').read_text().splitlines()]
-    if len({int(r['episode_index']) for r in sources}) != len(sources):
-        raise ValueError('Duplicate EEF source episode IDs')
-    instruction_paths, seen_instructions = [], {}
-    if instruction_source == 'seen':
-        for source in sources:
+    metadata = episode_metadata(root)
+    if len(sources) != info['total_episodes'] or set(metadata) != {int(s['episode_index']) for s in sources}:
+        raise ValueError('EEF source/metadata episodes differ')
+    tables = ShardCache()
+    first_episode = len(rows)
+    for source in sorted(sources, key=lambda s: s['episode_index']):
+        eid, n = int(source['episode_index']), int(source['length'])
+        samples = sample_count(source)
+        ep = metadata[eid]
+        path = root / info['data_path'].format(chunk_index=int(ep['data/chunk_index']), file_index=int(ep['data/file_index']))
+        frame = tables.episode(path, eid)
+        if len(frame) != n or int(ep['length']) != n:
+            raise ValueError(f'EEF episode length mismatch: {eid}')
+        np.testing.assert_array_equal(frame.frame_index, np.arange(n))
+        np.testing.assert_array_equal(frame['index'], np.arange(int(ep['dataset_from_index']), int(ep['dataset_to_index'])))
+        np.testing.assert_allclose(frame.timestamp, np.arange(n) / 50, atol=1e-5)
+        values = {}
+        for key, column in (('state', 'observation.state'), ('action', 'action')):
+            value = np.stack(frame[column]).astype(np.float64)
+            if value.shape != (n, 20) or not np.isfinite(value).all():
+                raise ValueError(f'Invalid {column}: episode {eid}')
+            values[key] = value
+            moments[key].append((n, value.min(0), value.max(0), value.sum(0), np.square(value).sum(0)))
+        np.testing.assert_allclose(values['action'][:-1], values['state'][1:], atol=1e-6)
+        if samples < n:
+            np.testing.assert_allclose(values['action'][-1], values['state'][-1], atol=1e-6)
+        videos = {}
+        for cam in CAMERAS:
+            key = 'observation.images.' + cam
+            prefix = 'videos/' + key
+            video = root / info['video_path'].format(video_key=key, chunk_index=int(ep[prefix+'/chunk_index']), file_index=int(ep[prefix+'/file_index']))
+            if not video.is_file():
+                raise FileNotFoundError(video)
+            videos[cam] = dict(path=str(video), start=float(ep[prefix+'/from_timestamp']))
+        rows.append(dict(episode_index=eid, length=n, sample_length=samples, task=source['source_task'],
+                         path=str(path), videos=videos, instruction=source['task']))
+        if vectors is not None:
+            rows[-1].update(episode_index=len(rows) - 1, source_split=root.name, source_episode_index=eid)
+            np.stack((values['state'], values['action']), axis=1).astype('<f4').tofile(vectors)
+        if instruction_source == 'seen':
             path = Path(source['instruction'])
-            texts = json.loads(path.read_text()).get('seen')
+            texts = json.loads(path.read_bytes()).get('seen')
             if (not isinstance(texts, list) or len(texts) != 100 or
                     any(not isinstance(text, str) or not text.strip() for text in texts)):
                 raise ValueError(f'Expected 100 valid seen instructions: {path}')
-            instruction_paths.append(path)
-            seen_instructions[int(source['episode_index'])] = texts
-    cot = CoTAnnotations(cot_root, sources, image_input_mode, cot_profile) if cot_root is not None else None
-    fingerprint = source_fingerprint(root, cot_root, image_input_mode, instruction_paths, cot_profile)
+            rows[-1]['seen_instructions'] = texts
+    if sum(row['length'] for row in rows[first_episode:]) != info['total_frames']:
+        raise ValueError(f'EEF total frame count mismatch: {root}')
+
+
+def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite', instruction_source='default', cot_profile='groundingpi_target_only', include_random=False):
+    if cot_profile not in COT_PROFILES or (cot_profile == 'groundingpi_extended' and (cot_root is None or image_input_mode != 'composite')):
+        raise ValueError('Extended CoT requires annotations and composite images; unsupported CoT profile or input mode')
+    if instruction_source not in ('default', 'seen'):
+        raise ValueError(f'Unsupported instruction_source: {instruction_source}')
+    if image_input_mode not in ('composite', 'separate'):
+        raise ValueError(f'Unsupported image_input_mode: {image_input_mode}')
+    if include_random and cot_root is not None:
+        raise ValueError('Randomized EEF episodes have no source-aligned CoT annotations')
+    base, cache = Path(dataset_root).resolve(), Path(cache_root).resolve()
+    protected = [base] + ([Path(cot_root).resolve()] if cot_root is not None else [])
+    if any(cache == p or p in cache.parents or cache in p.parents for p in protected):
+        raise ValueError('Source datasets and writable cache must be separate')
+    roots = [base / 'clean', base / 'random'] if include_random else [base / 'clean']
+    splits, fingerprints = {}, []
+    for root in roots:
+        sources = [json.loads(line) for line in (root / 'source_episodes.jsonl').read_text().splitlines()]
+        if len({int(row['episode_index']) for row in sources}) != len(sources):
+            raise ValueError(f'Duplicate EEF source episode IDs: {root}')
+        paths = [Path(row['instruction']) for row in sources] if instruction_source == 'seen' else []
+        fingerprints.append(source_fingerprint(root, cot_root, image_input_mode, paths, cot_profile))
+        splits[root] = sources
+    fingerprint = hashlib.sha256(''.join(fingerprints).encode()).hexdigest() if include_random else fingerprints[0]
     cache.mkdir(parents=True, exist_ok=True)
     with (cache / 'prepare.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         index_path = cache / 'index.json'
+        vector_path = cache / 'state_action.f32'
         if index_path.exists():
             saved = json.loads(index_path.read_text())
             if saved.get('source_fingerprint') != fingerprint:
                 raise ValueError('EEF/CoT source changed; choose a new cache directory')
             if not (cache / 'dataset_statistics.json').is_file():
                 raise ValueError('Missing EEF statistics; choose a new cache directory')
+            if include_random and vector_path.stat().st_size != saved['total_frames'] * 2 * 20 * 4:
+                raise ValueError('Invalid mixed EEF state/action cache size')
             return saved
+        cot = CoTAnnotations(cot_root, splits[roots[0]], image_input_mode, cot_profile) if cot_root is not None else None
         cot_eligible = cot.validate() if cot is not None else 0
-        metadata = episode_metadata(root)
-        if len(sources) != info['total_episodes'] or set(metadata) != {int(s['episode_index']) for s in sources}:
-            raise ValueError('EEF source/metadata episodes differ')
-        tables = ShardCache()
         rows, moments = [], {key: [] for key in ('state', 'action')}
-        for source in sorted(sources, key=lambda s: s['episode_index']):
-            eid, n = int(source['episode_index']), int(source['length'])
-            samples = sample_count(source)
-            ep = metadata[eid]
-            path = root / info['data_path'].format(chunk_index=int(ep['data/chunk_index']), file_index=int(ep['data/file_index']))
-            frame = tables.episode(path, eid)
-            if len(frame) != n or int(ep['length']) != n:
-                raise ValueError(f'EEF episode length mismatch: {eid}')
-            np.testing.assert_array_equal(frame.frame_index, np.arange(n))
-            np.testing.assert_array_equal(frame['index'], np.arange(int(ep['dataset_from_index']), int(ep['dataset_to_index'])))
-            np.testing.assert_allclose(frame.timestamp, np.arange(n) / 50, atol=1e-5)
-            values = {}
-            for key, column in (('state', 'observation.state'), ('action', 'action')):
-                value = np.stack(frame[column]).astype(np.float64)
-                if value.shape != (n, 20) or not np.isfinite(value).all():
-                    raise ValueError(f'Invalid {column}: episode {eid}')
-                values[key] = value
-                moments[key].append((n, value.min(0), value.max(0), value.sum(0), np.square(value).sum(0)))
-            np.testing.assert_allclose(values['action'][:-1], values['state'][1:], atol=1e-6)
-            if samples < n:
-                np.testing.assert_allclose(values['action'][-1], values['state'][-1], atol=1e-6)
-            videos = {}
-            for cam in CAMERAS:
-                key = 'observation.images.' + cam
-                prefix = 'videos/' + key
-                video = root / info['video_path'].format(video_key=key, chunk_index=int(ep[prefix+'/chunk_index']), file_index=int(ep[prefix+'/file_index']))
-                if not video.is_file():
-                    raise FileNotFoundError(video)
-                videos[cam] = dict(path=str(video), start=float(ep[prefix+'/from_timestamp']))
-            rows.append(dict(episode_index=eid, length=n, sample_length=samples, task=source['source_task'],
-                             path=str(path), videos=videos, instruction=source['task']))
-            if instruction_source == 'seen':
-                rows[-1]['seen_instructions'] = seen_instructions[eid]
+        # Shuffled batches span many large parquet shards. Share a read-only float32
+        # state/action table across workers, in the same episode order as the index.
+        temporary = vector_path.with_suffix('.tmp')
+        with (temporary.open('wb') if include_random else nullcontext(None)) as vectors:
+            for root, sources in splits.items():
+                _index_split(root, sources, instruction_source, rows, moments, vectors)
+        if include_random:
+            temporary.replace(vector_path)
         stats = {}
         for key, items in moments.items():
             count = sum(v[0] for v in items)
@@ -378,15 +404,16 @@ def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite
                 stat[name][ROTATION_DIMS] = value
             stats[key] = {name: value.tolist() for name, value in stat.items()}
         total_frames = sum(row['length'] for row in rows)
-        if total_frames != info['total_frames']:
-            raise ValueError('EEF total frame count mismatch')
         image_hw = [384, 320] if image_input_mode == 'composite' else [240, 320]
-        result = dict(source=str(root), source_fingerprint=fingerprint, episodes=rows, total_frames=total_frames,
+        result = dict(source=str(base if include_random else roots[0]), source_fingerprint=fingerprint, episodes=rows, total_frames=total_frames,
                       total_samples=sum(row['sample_length'] for row in rows), action_dim=20, state_dim=20, action_horizon=32,
                       image_hw=image_hw, quaternion_order='wxyz', cot_root=str(Path(cot_root).resolve()) if cot else None,
                       cot_episode_mapping=cot.mapping if cot else {}, cot_eligible_frames=cot_eligible,
                       cot_coordinate_frame=(('composite_320x384_v1' if image_input_mode == 'composite' else 'head_camera_320x240_v1') if cot else None),
                       image_input_mode=image_input_mode, instruction_source=instruction_source)
+        if include_random:
+            result['source_splits'] = [root.name for root in roots]
+            result['state_action_file'] = vector_path.name
         if cot_profile != 'groundingpi_target_only':
             result['cot_profile'] = cot_profile
         write_json(cache / 'dataset_statistics.json', {'robotwin_eef': dict(**stats, num_trajectories=len(rows), num_transitions=result['total_samples'])})
@@ -399,6 +426,13 @@ class RobotwinEEFLeRobotDataset(Dataset):
         self.data_cfg, self.training = data_cfg, training
         self.index = json.loads((Path(data_cfg.data_root_dir) / 'index.json').read_text())
         self.episodes = self.index['episodes']
+        self.vectors = None
+        if bool(getattr(data_cfg, 'include_random', False)) != ('random' in self.index.get('source_splits', [])):
+            raise ValueError('Dataset config and prepared EEF source splits disagree')
+        if 'state_action_file' in self.index:
+            self.vectors = np.memmap(Path(data_cfg.data_root_dir) / self.index['state_action_file'],
+                                     mode='r', dtype='<f4', shape=(self.index['total_frames'], 2, 20))
+            self.frame_starts = np.cumsum([0] + [ep['length'] for ep in self.episodes])
         self.instruction_source = getattr(data_cfg, 'instruction_source', 'default')
         if self.instruction_source != self.index.get('instruction_source', 'default'):
             raise ValueError('Dataset config and prepared instruction_source disagree')
@@ -441,14 +475,18 @@ class RobotwinEEFLeRobotDataset(Dataset):
         ei = bisect.bisect_right(self.ends, index)
         ep = self.episodes[ei]
         frame = index - (self.ends[ei-1] if ei else 0)
-        return ep, frame, self.tables.episode(Path(ep['path']), ep['episode_index'])
+        if self.vectors is not None:
+            vectors = self.vectors[self.frame_starts[ei]:self.frame_starts[ei+1]]
+            return ep, frame, vectors[:, 0], vectors[:, 1]
+        rows = self.tables.episode(Path(ep['path']), ep['episode_index'])
+        return ep, frame, rows['observation.state'].to_numpy(), rows.action.to_numpy()
 
     def _static(self, window):
-        _, frame, rows = window
+        _, frame, states, actions = window
         stats = self.stats['robotwin_eef']['state']
         scale = np.maximum(np.asarray(stats['max'])-np.asarray(stats['min']), EPS)
         # The final transition target can exceed the observed-state range; do not clip it.
-        delta = np.asarray(rows.action.iloc[frame])-np.asarray(rows['observation.state'].iloc[frame])
+        delta = actions[frame] - states[frame]
         return np.max(2*np.abs(delta)/scale) < self.threshold
 
     def __getitem__(self, index):
@@ -460,7 +498,7 @@ class RobotwinEEFLeRobotDataset(Dataset):
                 if not self._static(candidate):
                     window = candidate
                     break
-        ep, frame, rows = window
+        ep, frame, states, actions = window
         indices = image_frame_indices(frame, self.history_frames, self.history_stride, self.history_padding)
         unique = sorted(set(indices))
         decoded = {cam: get_frames_by_timestamps(ep['videos'][cam]['path'],
@@ -481,9 +519,9 @@ class RobotwinEEFLeRobotDataset(Dataset):
         positions = frame + np.arange(32)
         samples = ep.get('sample_length', ep['length']-1)
         valid = positions < samples
-        actions = np.stack(rows.action.iloc[np.minimum(positions, samples-1)])
+        actions = np.stack(actions[np.minimum(positions, samples-1)])
         stats = self.stats['robotwin_eef']
-        result = dict(image=image_sample, state=normalize(np.asarray(rows['observation.state'].iloc[frame])[None], stats['state']),
+        result = dict(image=image_sample, state=normalize(states[frame][None], stats['state']),
                       action=normalize(actions, stats['action']), action_mask=valid, lang=ep['instruction'],
                       episode_index=ep['episode_index'], frame_index=frame)
         if self.cot is not None:

@@ -12,6 +12,7 @@ Conventions:
 
 # Standard Library
 import argparse
+import gc
 import json
 import os
 import time
@@ -93,6 +94,8 @@ def prepare_data(cfg, accelerator, output_dir) -> DataLoader:
     vla_train_dataloader = build_dataloader(cfg=cfg, dataset_py=cfg.datasets.vla_data.dataset_py)
 
     accelerator.dataloader_config.dispatch_batches = False
+    if cfg.datasets.vla_data.get('preprocess_history_images', False):
+        accelerator.dataloader_config.non_blocking = True
     if dist.is_initialized():
         dist.barrier()
     return vla_train_dataloader
@@ -304,8 +307,16 @@ class VLATrainer(TrainerUtils):
 
     def _log_metrics(self, metrics):
         """Record training metrics."""
-        rank = dist.get_rank() if dist.is_initialized() else 0
-        if self.completed_steps % self.config.trainer.logging_frequency == 0 and rank == 0:
+        if self.completed_steps % self.config.trainer.logging_frequency:
+            return
+        device = self.accelerator.device
+        peak_fraction = torch.tensor(torch.cuda.max_memory_reserved(device) / torch.cuda.get_device_properties(device).total_memory,
+                                     device=device)
+        if dist.is_initialized():
+            dist.all_reduce(peak_fraction, op=dist.ReduceOp.MAX)
+        if self.accelerator.is_main_process:
+            metrics['memory/peak_fraction'] = peak_fraction
+            metrics = {k: v.item() if isinstance(v, torch.Tensor) else v for k, v in metrics.items()}
             engine_step = getattr(self.model, "global_steps", None)
             if engine_step is not None:
                 metrics["optimizer_step"] = int(engine_step)
@@ -342,7 +353,7 @@ class VLATrainer(TrainerUtils):
 
         return batch_vla
 
-    def train(self):
+    def train(self, *, gc_freeze_after_steps=0):
         """Execute training loop."""
         # HF from_pretrained leaves the backbone in eval mode. Explicitly switch
         # every submodule so dropout and gradient checkpointing work in training.
@@ -355,6 +366,7 @@ class VLATrainer(TrainerUtils):
             disable=not self.accelerator.is_local_main_process,
         )
 
+        freeze_step = self.completed_steps + gc_freeze_after_steps if gc_freeze_after_steps > 0 else None
         optimizer_started = time.perf_counter()
         while self.completed_steps < self.config.trainer.max_train_steps:
             t_start_data = time.perf_counter()
@@ -400,11 +412,6 @@ class VLATrainer(TrainerUtils):
                     raise RuntimeError('Action decoder collapsed in two consecutive health checks; stopping')
 
             step_metrics['timing/optimizer_step'] = time.perf_counter() - optimizer_started
-            peak_fraction = torch.tensor(torch.cuda.max_memory_reserved() / torch.cuda.get_device_properties(self.accelerator.device).total_memory,
-                                         device=self.accelerator.device)
-            if dist.is_initialized():
-                dist.all_reduce(peak_fraction, op=dist.ReduceOp.MAX)
-            step_metrics['memory/peak_fraction'] = peak_fraction.item()
             step_metrics["timing/data"] = t_end_data - t_start_data
             step_metrics["timing/model"] = t_end_model - t_start_model
             self._log_metrics(step_metrics)
@@ -412,6 +419,12 @@ class VLATrainer(TrainerUtils):
 
             if self.completed_steps % self.config.trainer.save_interval == 0 and self.completed_steps > 0:
                 self._save_checkpoint()
+
+            if self.completed_steps == freeze_step and gc.isenabled():
+                # Dedicated training ranks keep the warmed-up heap until process exit.
+                del batch_vla, step_metrics
+                gc.collect()
+                gc.freeze()
 
             if self.completed_steps >= self.config.trainer.max_train_steps:
                 break
@@ -473,12 +486,12 @@ class VLATrainer(TrainerUtils):
             if self.accelerator.sync_gradients:
                 self.lr_scheduler.step()
 
-        metrics = {"action_dit_loss": action_loss.item()}
+        metrics = {"action_dit_loss": action_loss.detach()}
         if "fast_token_loss" in output_dict:
-            metrics.update(fast_token_loss=output_dict["fast_token_loss"].item(), total_loss=total_loss.item())
+            metrics.update(fast_token_loss=output_dict["fast_token_loss"].detach(), total_loss=total_loss.detach())
         if "cot_loss" in output_dict:
-            metrics.update(cot_loss=output_dict["cot_loss"].item(), cot_samples=output_dict["cot_samples"].item(),
-                           total_loss=total_loss.item())
+            metrics.update(cot_loss=output_dict["cot_loss"].detach(), cot_samples=output_dict["cot_samples"].detach(),
+                           total_loss=total_loss.detach())
         if hasattr(self.model, "get_global_grad_norm"):
             norm = self.model.get_global_grad_norm()
             if norm is not None:
@@ -528,7 +541,7 @@ def configure_gradient_accumulation(cfg, training_accelerator):
         training_accelerator.gradient_state.plugin_kwargs["sync_each_batch"] = True
 
 
-def main(cfg) -> None:
+def main(cfg, *, dedicated_process=False) -> None:
     logger.info("VLA Training :: Warming Up")
 
     cfg = wrap_config(cfg)
@@ -556,7 +569,8 @@ def main(cfg) -> None:
     )
 
     trainer.prepare_training()
-    trainer.train()
+    gc_warmup = int(cfg.trainer.get("gc_freeze_after_steps", 0)) if dedicated_process else 0
+    trainer.train(gc_freeze_after_steps=gc_warmup)
 
     logger.info("... and that's all, folks!")
     if dist.is_initialized():
@@ -594,4 +608,4 @@ if __name__ == "__main__":
         print("🔍 Rank 0 waiting for debugger attach on port 10092...")
         debugpy.wait_for_client()
 
-    main(cfg)
+    main(cfg, dedicated_process=True)

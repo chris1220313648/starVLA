@@ -1,4 +1,4 @@
-"""Measure eight-GPU history5 throughput and power; never start a production run."""
+"""Measure eight-GPU history5 throughput and power at per-GPU batches of 16, 24 and 32."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 import csv
@@ -6,6 +6,7 @@ import json
 import math
 import os
 from pathlib import Path
+import resource
 import shutil
 import signal
 import socket
@@ -109,7 +110,7 @@ def train_worker(config_path):
     # Hooks are confined to this benchmark process; the production trainer is untouched.
     trainer.VLATrainer._log_metrics = log_metrics
     trainer.VLATrainer._finalize_training = finalize
-    trainer.main(cfg)
+    trainer.main(cfg, dedicated_process=True)
 
 
 def sample_gpus(path, done, errors):
@@ -186,7 +187,9 @@ def summarize_trial(run, batch, repeat, steps):
     return result
 
 
-def ranking(results):
+def ranking(results, candidates=None):
+    if candidates is not None:
+        results = [row for row in results if row['batch'] in candidates]
     groups = {}
     failed = {r['batch'] for r in results if r['status'] != 'ok'}
     for row in results:
@@ -197,7 +200,7 @@ def ranking(results):
         for b, rows in groups.items()], key=lambda r: r['samples_per_second'], reverse=True)
 
 
-def run_benchmark(output, resume=False):
+def run_benchmark(output, resume=False, batch_size=None):
     from omegaconf import OmegaConf
     import pynvml as nv
     from types import SimpleNamespace
@@ -208,7 +211,9 @@ def run_benchmark(output, resume=False):
     if (output / 'status.json').exists() and not resume:
         raise FileExistsError('Use a fresh benchmark output directory')
     shutil.copy2(__file__, output / ('benchmark_resumed.py' if resume else 'benchmark_script.py'))
-    state = dict(status='preparing', pid=os.getpid(), results=[], config='history5_stride40_causal',
+    candidates = (batch_size,) if batch_size is not None else (16, 24, 32)
+    state = dict(status='preparing', pid=os.getpid(), results=[], batch_candidates=candidates,
+                 config='history5_stride40_causal',
                  gradient_accumulation_steps=1, gpus=list(range(8)))
     if resume:
         previous = json.loads((output / 'status.json').read_text())
@@ -301,7 +306,9 @@ def run_benchmark(output, resume=False):
         write_json(run/'command.json', dict(command=command, cwd=str(ROOT), env={
             k: env[k] for k in ('CUDA_VISIBLE_DEVICES', 'WANDB_MODE', 'TOKENIZERS_PARALLELISM',
                 'NO_ALBUMENTATIONS_UPDATE', 'OMP_NUM_THREADS', 'MAX_JOBS',
-                'TORCHDYNAMO_DISABLE', 'PYTHONUNBUFFERED', 'PYTHONPATH', 'CUDA_HOME')}))
+                'TORCHDYNAMO_DISABLE', 'PYTHONUNBUFFERED', 'PYTHONPATH', 'CUDA_HOME',
+                'GLOO_SOCKET_IFNAME', 'NCCL_SOCKET_IFNAME', 'NCCL_IB_HCA') if k in env},
+            rlimit_nofile=resource.getrlimit(resource.RLIMIT_NOFILE)))
         save(status='running', batch=batch, repeat=repeat, current_run=str(run))
         print(f'Starting batch={batch}, repeat={repeat}, steps={steps}', flush=True)
         done, errors = threading.Event(), []
@@ -336,28 +343,23 @@ def run_benchmark(output, resume=False):
         else:
             result = summarize_trial(run,batch,repeat,steps)
         state['results'].append(result)
-        save(ranking=ranking(state['results']))
+        save(ranking=ranking(state['results'], candidates))
         print('RESULT '+json.dumps({k:result[k] for k in ('status','batch','repeat','samples_per_second','power_stable') if k in result}),flush=True)
         return result
 
     try:
         save()
-        lower, upper = 0, 1
-        while trial(upper)['status'] == 'ok':
-            lower, upper = upper, upper*2
-        if not lower:
-            raise RuntimeError('Batch 1 does not fit')
-        while upper-lower > 1:
-            middle = (upper+lower)//2
-            if trial(middle)['status'] == 'ok':
-                lower = middle
-            else:
-                upper = middle
-        tested = {r['batch'] for r in state['results']}
-        if lower > 1 and lower-1 not in tested:
-            trial(lower-1)
+        if batch_size is not None:
+            result = trial(batch_size)
+            save(status='complete' if result['status'] == 'ok' else 'failed',
+                 single_batch=batch_size, benchmark_complete=result['status'] == 'ok')
+            return
+        for batch in candidates:
+            if trial(batch)['status'] == 'oom':
+                break
         while True:
-            confirmed = ranking(state['results'])[:2]
+            eligible = ranking(state['results'], candidates)
+            confirmed = eligible[:2]
             if not confirmed:
                 raise RuntimeError('No stable candidates remain')
             pending = [(r['batch'], repeat, 200) for repeat in (2,3) for r in
@@ -371,9 +373,11 @@ def run_benchmark(output, resume=False):
             for batch, repeat, steps in pending:
                 if trial(batch,repeat,steps)['status'] != 'ok':
                     break
+        first_failure = min((row for row in state['results'] if row['batch'] in candidates and row['status'] != 'ok'),
+                            key=lambda row: row['batch'], default={})
         save(status='complete',confirmed_ranking=confirmed,selected_batch=confirmed[0]['batch'],
-             max_validated_batch=lower,first_failing_batch=upper,
-             first_failure_kind=next(r['status'] for r in state['results'] if r['batch']==upper),
+             max_validated_batch=max(row['batch'] for row in eligible),
+             first_failing_batch=first_failure.get('batch'), first_failure_kind=first_failure.get('status'),
              near_tie=len(confirmed)==2 and confirmed[0]['samples_per_second']/confirmed[1]['samples_per_second'] < 1.03)
     except BaseException as error:
         stop_child()
@@ -389,6 +393,8 @@ def self_test():
     assert not is_oom('RuntimeError: invalid image')
     assert failure_kind('FloatingPointError: Training produced a non-finite loss') == 'nonfinite'
     assert ranking([dict(batch=48,status='nonfinite')]) == []
+    past = [dict(batch=b, status='ok', measured_samples=b, measured_seconds=1) for b in (16, 20, 24)]
+    assert [r['batch'] for r in ranking(past, (16, 24, 32))] == [24, 16]
     rows=[dict(monotonic=i/5,power_w=400.) for i in range(51)]
     assert power_summary(rows,0,10)['cv']==0
     for row in rows[10:21]:
@@ -409,12 +415,16 @@ if __name__ == '__main__':
     parser.add_argument('--train-worker',type=Path)
     parser.add_argument('--self-test',action='store_true')
     parser.add_argument('--resume',action='store_true')
+    parser.add_argument('--batch-size',type=int,
+                        help='Run only this per-GPU batch for one 200-step trial')
     args=parser.parse_args()
+    if args.batch_size is not None and (args.batch_size < 1 or args.resume):
+        parser.error('--batch-size must be positive and cannot be combined with --resume')
     if args.self_test:
         self_test()
     elif args.train_worker:
         train_worker(args.train_worker)
     elif args.output:
-        run_benchmark(args.output,args.resume)
+        run_benchmark(args.output,args.resume,args.batch_size)
     else:
         parser.error('--output is required')

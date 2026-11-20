@@ -20,7 +20,7 @@ from starVLA.model.framework.base_framework import baseframework
 from starVLA.model.framework.VLM4A._groundingpi_config import grounding_config
 from starVLA.model.framework.VLM4A.PI0 import _norm, _gated_residual
 from starVLA.model.modules.action_model.OpenPI_ActionHead import GemmaDims, OpenPI05ActionHead
-from starVLA.model.modules.vlm.GroundingPI import GroundingPIInterface
+from starVLA.model.modules.vlm.GroundingPI import GroundingPIInterface, groundingpi_task_prompt
 from starVLA.model.modules.action_model.fast_ActionHeader import Fast_Action_Tokenizer
 from starVLA.model.tools import FRAMEWORK_REGISTRY
 
@@ -72,7 +72,7 @@ class GroundingPIPI05(baseframework):
             raise ValueError('Dataset and model cot_profile disagree')
         if self.cot_training_mode not in ('legacy', 'shared_canvas_v1', 'history_canvas_v1', 'separate_head_v1'):
             raise ValueError('Unsupported cot_training_mode')
-        self.config.datasets.vla_data.get('history_frames', 0)
+        self.history_frames = int(data_cfg.get('history_frames', 0))
         self.config.datasets.vla_data.get('history_stride', 40)
         self.cot_prompt = str(self.config.framework.get('cot_prompt', ''))
         if self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1') and (not self.cot_loss_weight or not self.cot_prompt.strip()):
@@ -134,7 +134,7 @@ class GroundingPIPI05(baseframework):
         self._initial_samples = {k: p.detach().flatten()[:256].float().cpu().clone() for k, p in watched.items()}
         for name, parameter in watched.items():
             def record(grad, name=name):
-                self._gradient_norms[name] = float(grad.detach().float().norm())
+                self._gradient_norms[name] = grad.detach().float().norm()
             parameter.register_hook(record)
 
     @property
@@ -152,7 +152,7 @@ class GroundingPIPI05(baseframework):
                 raise ValueError('Prefix/expert head dimensions do not match')
 
     def _prefix_prompts(self, examples):
-        prompts = ([f'Task: {str(e["lang"]).strip()};\nAction: ' for e in examples]
+        prompts = ([groundingpi_task_prompt(e["lang"]) + 'Action: ' for e in examples]
                    if self.continuous_state else
                    [state_prompt(e['lang'], e['state'], self.state_dim) for e in examples])
         if self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1'):
@@ -162,17 +162,32 @@ class GroundingPIPI05(baseframework):
     def _prefix_inputs(self, examples, solutions=None):
         if not examples:
             raise ValueError('At least one example is required')
+        kwargs = dict(solutions=solutions, allow_missing_solutions=True) if solutions is not None else {}
+        if 'pixel_values' in examples[0]:
+            grids = [e['image_grid_thw'] for e in examples]
+            if (self.history_frames != 4 and self.cot_training_mode != 'history_canvas_v1') or any(len(grid) != 5 for grid in grids):
+                raise ValueError('Preprocessed history inputs require five views per example')
+            image_inputs = dict(pixel_values=torch.cat([e['pixel_values'] for e in examples]),
+                                image_grid_thw=torch.tensor([row for grid in grids for row in grid]))
+            prompts = self._prefix_prompts(examples)
+            if solutions is not None and len(solutions) == len(examples):
+                encoded = [e.get('history_text') for e in examples]
+                if all(row is not None and row[0] == prompt and row[1] == answer
+                       for row, prompt, answer in zip(encoded, prompts, solutions)):
+                    kwargs['worker_text'] = [row[2] for row in encoded]
+            return self.qwen_vl_interface.build_inputs_from_patches(
+                image_inputs, [len(grid) for grid in grids], prompts, **kwargs
+            )
         if any(not e['image'] for e in examples):
             raise ValueError('Each example requires images')
         images = to_pil_preserve([e['image'] for e in examples])
-        if self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1'):
-            count = 5 if self.cot_training_mode == 'history_canvas_v1' else 1
+        if self.history_frames or self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1'):
+            count = 5 if self.history_frames or self.cot_training_mode == 'history_canvas_v1' else 1
             if any(len(views) != count or any(im.size != (320, 384) for im in views) for views in images):
-                raise ValueError(f'Canvas CoT requires {count} 320x384 composites per sample')
+                raise ValueError(f'Canvas input requires {count} 320x384 composites per sample')
         elif self.cot_training_mode == 'separate_head_v1':
             if any(len(views) != 3 or any(image.size != (320, 240) for image in views) for views in images):
                 raise ValueError('Separate-view CoT requires three 320x240 images per sample')
-        kwargs = dict(solutions=solutions, allow_missing_solutions=True) if solutions is not None else {}
         return self.qwen_vl_interface.build_qwenvl_inputs(images, self._prefix_prompts(examples), **kwargs)
 
     def prepare_prefix(self, examples):
@@ -453,11 +468,11 @@ class GroundingPIPI05(baseframework):
         for name, parameter in self._watched.items():
             changed = not torch.equal(parameter.detach().flatten()[:256].float().cpu(), self._initial_samples[name])
             self._updated[name] = self._updated.get(name, False) or changed
-        values = list(self._gradient_norms.values())
-        result = {'representative_grad_norms': dict(self._gradient_norms),
+        norms = {name: float(norm) for name, norm in self._gradient_norms.items()}
+        result = {'representative_grad_norms': norms,
                   'representative_parameters_updated': dict(self._updated),
                   'peak_allocated_gib': torch.cuda.max_memory_allocated() / 2**30,
-                  'stop': not all(np.isfinite(v) for v in values)}
+                  'stop': not all(np.isfinite(v) for v in norms.values())}
         if torch.distributed.is_initialized():
             ranks = [None] * torch.distributed.get_world_size()
             torch.distributed.all_gather_object(ranks, result)

@@ -74,6 +74,29 @@ def test_labels_cover_only_assistant_and_eos(interface):
     assert (output['labels'][output['attention_mask'] == 0] == -100).all()
 
 
+@pytest.mark.parametrize('cot_mode', ['history_canvas_v1', 'legacy'])
+def test_worker_history_matches_raw_inputs(interface, cot_mode):
+    from PIL import Image
+    from starVLA.model.framework.VLM4A.GroundingPIPI05 import GroundingPIPI05
+    from starVLA.model.modules.vlm.GroundingPI import collate_history_images
+
+    processor = interface.processor.image_processor
+    processor.side_effect = lambda images, **kw: {
+        'pixel_values': torch.tensor([im.getpixel((0, 0)) for im in images]),
+        'image_grid_thw': torch.tensor([[1, 2, 2]] * len(images)),
+    }
+    model = SimpleNamespace(qwen_vl_interface=interface, cot_training_mode=cot_mode, history_frames=4,
+                            _prefix_prompts=lambda examples: [e['lang'] for e in examples])
+    views = [Image.new('RGB', (320, 384), (i, 0, 0)) for i in range(5)]
+    batch = [dict(image=views, lang='move'), dict(image=views[::-1], lang='longer instruction')]
+    packed = collate_history_images(batch, image_processor=processor)
+    for solutions in (None, [None, 'bbox']):
+        raw, prepared = (GroundingPIPI05._prefix_inputs(model, rows, solutions) for rows in (batch, packed))
+        assert raw.keys() == prepared.keys()
+        for key in raw:
+            torch.testing.assert_close(raw[key], prepared[key], rtol=0, atol=0)
+
+
 def test_bad_batch_and_grid_fail(interface):
     with pytest.raises(ValueError):
         interface.build_qwenvl_inputs([[1]], [])
@@ -220,3 +243,36 @@ def test_mixed_missing_assistant_answers(interface):
         interface.build_qwenvl_inputs([[1]],['short'],[None])
     empty=interface.build_qwenvl_inputs([[1]],['short'],[None],allow_missing_solutions=True)
     assert empty.labels.eq(-100).all() and empty.prefix_mask.equal(empty.attention_mask.bool())
+
+
+def test_history_worker_text_survives_rebatching_and_changed_answers(interface, monkeypatch):
+    from PIL import Image
+    from starVLA.model.framework.VLM4A.GroundingPIPI05 import GroundingPIPI05
+    from starVLA.model.modules.vlm.GroundingPI import collate_history_training, groundingpi_task_prompt
+
+    interface.processor.tokenizer.pad_token_id = 0
+    interface.processor.image_processor.side_effect = lambda images, **_: {
+        'pixel_values': torch.tensor([im.getpixel((0, 0)) for im in images]),
+        'image_grid_thw': torch.tensor([[1, 2, 2]] * len(images)),
+    }
+    cot_prompt = 'Ground the current view.'
+    rows = [{'lang': lang, 'cot': cot, 'image': [Image.new('RGB', (320, 384), (i, 0, 0))] * 5}
+            for i, (lang, cot) in enumerate([('pick up', 'box'), ('turn right', None), ('stack the cubes', 'two boxes')])]
+    collate = partial(collate_history_training, processor=interface.processor, cot_prompt=cot_prompt,
+                      template='{instruction}')
+    parts = collate(rows[:2]) + collate(rows[2:])
+    rows, parts = rows[::-1], parts[::-1]
+    model = SimpleNamespace(qwen_vl_interface=interface, history_frames=4, cot_training_mode='history_canvas_v1',
+                            _prefix_prompts=lambda batch: [groundingpi_task_prompt(e['lang']) + cot_prompt for e in batch])
+    answers = [e['cot'] for e in rows]
+    build = partial(GroundingPIPI05._prefix_inputs, model)
+    expected = build(rows, answers)
+    with monkeypatch.context() as patch:
+        patch.setattr(interface, 'pack_text', Mock(side_effect=AssertionError('retokenized on the training rank')))
+        actual = build(parts, answers)
+    for key in expected:
+        assert torch.equal(actual[key], expected[key])
+    for changed_answers in (None, [None, 'replacement box', None]):
+        expected, actual = build(rows, changed_answers), build(parts, changed_answers)
+        assert expected.keys() == actual.keys()
+        assert all(torch.equal(expected[k], actual[k]) for k in expected)

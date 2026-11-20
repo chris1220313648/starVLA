@@ -1,5 +1,6 @@
 """Validate the complete EEF index and sample real image/action windows."""
 import json
+from collections import Counter
 import numpy as np
 from transformers import AutoProcessor
 
@@ -9,9 +10,14 @@ from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_dataset import Rob
 def validate(args):
     from examples.simBenchmarks.Robotwin.train_files.groundingpi_robotwin import prepare, config, validation_path
     manifest = prepare(args)
-    tasks = {episode['task'] for episode in manifest['episodes']}
-    counts = {task: sum(row['task'] == task for row in manifest['episodes']) for task in tasks}
-    if len(tasks) != 50 or set(counts.values()) != {50}:
+    episodes = manifest['episodes']
+    counts = Counter(ep['task'] for ep in episodes)
+    if getattr(args, 'include_random', False):
+        for split, expected in (('clean', 50), ('random', 500)):
+            split_counts = Counter(ep['task'] for ep in episodes if ep['source_split'] == split)
+            if len(counts) != 50 or split_counts.keys() != counts.keys() or set(split_counts.values()) != {expected}:
+                raise ValueError(f'Formal mixed EEF training requires {expected} {split} episodes for each of the 50 tasks')
+    elif len(counts) != 50 or set(counts.values()) != {50}:
         raise ValueError('Formal EEF training requires all 50 tasks, 50 episodes each')
     write_json(validation_path(args), dict(passed=False, manifest=manifest))
     dataset_class = RobotwinEEFDataset
@@ -29,7 +35,7 @@ def validate(args):
     history = int(history_cfg.get('history_frames', 0))
     padding = history_cfg.get('history_padding', 'current_in_place')
     report_padding = 'current' if padding == 'current_in_place' else padding
-    history_contract = dict(frames=history, stride=int(history_cfg.get('history_stride', 40)), include_first=True, pad=report_padding, cot_target='current') if history else None
+    history_contract = dict(frames=history, stride=int(history_cfg.get('history_stride', 40)), include_first=True, pad=report_padding, cot_target='current' if args.with_cot else None) if history else None
     expected_images = 5 if history else 3 if separate else 1
     expected_size = (320, 240) if separate else (320, 384)
     expected_cot_frame = 'head_camera_320x240_v1' if separate else 'composite_320x384_v1'
