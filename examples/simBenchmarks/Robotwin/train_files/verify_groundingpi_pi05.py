@@ -32,12 +32,14 @@ def main():
     assert serving_cfg.datasets.vla_data.normalize_state_on_server
     attention_mode = cfg.framework.get('vlm_attention_mode', 'prefix_bidirectional')
     assert serving_cfg.framework.get('vlm_attention_mode', 'prefix_bidirectional') == attention_mode
-    eef = cfg.datasets.vla_data.dataset_py in ('robotwin_eef', 'robotwin_eef_lerobot')
+    eef = cfg.datasets.vla_data.dataset_py in ('robotwin_eef', 'robotwin_eef_lerobot', 'robodojo_eef_lerobot')
     separate = eef and getattr(cfg.datasets.vla_data, 'image_input_mode', 'composite') == 'separate'
     if eef:
         from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_dataset import get_vla_dataset as get_eef_dataset
         if cfg.datasets.vla_data.dataset_py == 'robotwin_eef_lerobot':
             from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_lerobot_dataset import get_vla_dataset as get_eef_dataset
+        elif cfg.datasets.vla_data.dataset_py == 'robodojo_eef_lerobot':
+            from examples.simBenchmarks.RoboDojo.train_files.robodojo_eef_lerobot_dataset import get_vla_dataset as get_eef_dataset
         dataset = get_eef_dataset(cfg.datasets.vla_data, training=False)
         samples = [dataset[0], dataset[len(dataset)//2]]
     else:

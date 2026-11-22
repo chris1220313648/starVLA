@@ -119,7 +119,7 @@ class PolicyServerWrapper:
     def _get_processor(self, unnorm_key: Optional[str]) -> PolicyNormProcessor:
         cache_key = unnorm_key if unnorm_key is not None else "__default__"
         if cache_key not in self._norm_processors:
-            if self._model_cfg.get('datasets', {}).get('vla_data', {}).get('dataset_py') in ('robotwin_eef', 'robotwin_eef_lerobot'):
+            if self._model_cfg.get('datasets', {}).get('vla_data', {}).get('dataset_py') in ('robotwin_eef', 'robotwin_eef_lerobot', 'robodojo_eef_lerobot'):
                 from examples.simBenchmarks.Robotwin.robotwin_eef import EEFNormProcessor
                 processor = EEFNormProcessor
             else:

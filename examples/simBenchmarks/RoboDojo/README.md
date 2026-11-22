@@ -22,7 +22,32 @@ The released policies share the same observation/action contract:
 | Predicted action horizon | 50 |
 | Evaluation replanning interval | Execute 16 actions, then request a new chunk |
 
-## Training
+## GroundingPI training on EE LeRobot v3
+
+The GroundingPIPI05 recipe reads `RoboDojo_ee_lerobot_v30_video` directly:
+35 tasks, 100 episodes per task, native 25 FPS, and three RGB cameras. It
+converts the recorded `xyz + wxyz quaternion + gripper` state/actions to
+20D rotation-6D vectors in a separate cache. Native action targets and every
+action row are retained. When a camera segment is one frame short, its last
+valid image is repeated without reading into the next episode.
+
+```bash
+GPUS=0,1,2,3,4,5,6,7 \
+bash examples/simBenchmarks/RoboDojo/train_files/run_groundingpi_pi05_eef_history5_stride40.sh
+```
+
+Defaults: GroundingPI base weights, causal FlashAttention 2, no CoT, five
+320x384 composites (first frame, t-120, t-80, t-40, current), a 32-action
+horizon, batch 24 per GPU, 500 warmup steps and ten epochs. The 1,856,102-frame
+dataset takes 96,680 optimizer steps on eight GPUs. `DATASET_ROOT`, `DATA_ROOT`,
+`OUTPUT_PATH`, `STARVLA_PYTHON` and `TRAIN_PORT` can override local paths and
+runtime settings. The pipeline validates data, runs a 30-step smoke and strict
+checkpoint reload, then starts a fresh formal run. It records `status.json`,
+logs and checkpoints every 5,000 steps, and verifies the final model. Simulation
+evaluation is a separate step; the released joint-action evaluator below is
+for the published v2.1 policies.
+
+## Released-policy training on LeRobot v2.1
 
 ### Download the official dataset
 

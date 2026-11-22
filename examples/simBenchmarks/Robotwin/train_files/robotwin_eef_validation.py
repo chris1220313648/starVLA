@@ -12,7 +12,11 @@ def validate(args):
     manifest = prepare(args)
     episodes = manifest['episodes']
     counts = Counter(ep['task'] for ep in episodes)
-    if getattr(args, 'include_random', False):
+    robodojo = getattr(args, 'dataset_kind', 'robotwin') == 'robodojo'
+    if robodojo:
+        if len(counts) != 35 or set(counts.values()) != {100}:
+            raise ValueError('Formal RoboDojo training requires all 35 tasks, 100 episodes each')
+    elif getattr(args, 'include_random', False):
         for split, expected in (('clean', 50), ('random', 500)):
             split_counts = Counter(ep['task'] for ep in episodes if ep['source_split'] == split)
             if len(counts) != 50 or split_counts.keys() != counts.keys() or set(split_counts.values()) != {expected}:
@@ -24,6 +28,9 @@ def validate(args):
     if getattr(args, 'dataset_root', None) is not None:
         from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_lerobot_dataset import RobotwinEEFLeRobotDataset
         dataset_class = RobotwinEEFLeRobotDataset
+    if robodojo:
+        from examples.simBenchmarks.RoboDojo.train_files.robodojo_eef_lerobot_dataset import get_vla_dataset
+        dataset_class = get_vla_dataset
     dataset = dataset_class(config(args).datasets.vla_data, training=False)
     cot_eligible_frames = None
     if getattr(args, 'with_cot', False) and dataset_class is RobotwinEEFDataset:
@@ -41,9 +48,21 @@ def validate(args):
     expected_cot_frame = 'head_camera_320x240_v1' if separate else 'composite_320x384_v1'
     # Include episode tails to check padding/masking as well as starts.
     starts = [0, *dataset.ends[:-1]]
-    chosen = np.linspace(0, len(starts) - 1, args.sample_episodes, dtype=int)
-    for i in chosen:
-        for index in (starts[i], dataset.ends[i] - 1):
+    chosen = set(map(int, np.linspace(0, len(starts) - 1, args.sample_episodes, dtype=int)))
+    if robodojo:
+        import av
+        chosen.update(manifest['validation_episodes'])
+        paths = {video['path'] for ep in episodes for video in ep['videos'].values()}
+        for path in sorted(paths):
+            with av.open(path) as container:
+                stream = container.streams.video[0]
+                if stream.average_rate != 25 or (stream.height, stream.width) != (480, 640):
+                    raise ValueError(f'Unexpected RoboDojo video FPS/resolution: {path}')
+    for position, i in enumerate(sorted(chosen)):
+        indices = [starts[i], dataset.ends[i] - 1]
+        if robodojo:
+            indices.append((starts[i] + dataset.ends[i] - 1)//2)
+        for index in sorted(set(indices)):
             row = dataset[index]
             assert row['state'].shape == (1, 20) and row['action'].shape == (32, 20)
             assert row['action_mask'].shape == (32,) and row['action_mask'].any()
@@ -54,6 +73,8 @@ def validate(args):
             if row.get('cot') is not None:
                 assert 'cot_image' not in row and row['cot_coordinate_frame'] == expected_cot_frame
                 assert row['cot_metadata']['answer_available']
+        if robodojo and (position+1) % 25 == 0:
+            print(f'Decoded {position+1}/{len(chosen)} RoboDojo boundary/task episodes', flush=True)
     processor = AutoProcessor.from_pretrained(str(args.model), trust_remote_code=True, local_files_only=True)
     pixels = processor.image_processor(images=dataset[0]['image'], return_tensors='pt')
     tokens = [int(grid.prod()) // processor.image_processor.merge_size**2 for grid in pixels['image_grid_thw']]
