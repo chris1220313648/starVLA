@@ -210,6 +210,73 @@ def test_causal_flash_matches_sdpa_outputs_and_gradients(model, monkeypatch, cau
         torch.testing.assert_close(tensor.grad, grad, rtol=.02, atol=.02)
 
 
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='requires CUDA'))])
+def test_shared_flash_packing_matches_checkpointed_training(model, monkeypatch, device):
+    from unittest.mock import Mock
+    from transformers import modeling_flash_attention_utils as flash
+
+    if device == 'cpu':
+        def varlen(q, k, v, cu_seqlens_q, cu_seqlens_k, max_seqlen_q, max_seqlen_k, causal=False, softmax_scale=None):
+            # Replace just the GPU kernel; Transformers still runs both production packing paths.
+            assert cu_seqlens_q[-1] == len(q) and cu_seqlens_k[-1] == len(k) == len(v)
+            assert max_seqlen_q == cu_seqlens_q.diff().max() and max_seqlen_k == cu_seqlens_k.diff().max()
+            outputs = []
+            for i in range(len(cu_seqlens_q) - 1):
+                qs = slice(cu_seqlens_q[i], cu_seqlens_q[i + 1])
+                ks = slice(cu_seqlens_k[i], cu_seqlens_k[i + 1])
+                groups = q.shape[1] // k.shape[1]
+                qi = q[qs].transpose(0, 1)
+                ki = k[ks].repeat_interleave(groups, dim=1).transpose(0, 1)
+                vi = v[ks].repeat_interleave(groups, dim=1).transpose(0, 1)
+                output = nn.functional.scaled_dot_product_attention(qi, ki, vi, is_causal=causal, scale=softmax_scale)
+                outputs.append(output.transpose(0, 1))
+            return torch.cat(outputs)
+
+        functions = (None, varlen, None, flash._pad_input, flash._unpad_input)
+        process = flash._lazy_define_process_function(varlen)
+        monkeypatch.setattr(flash, 'lazy_import_flash_attention', lambda *a, **kw: (functions, process))
+    else:
+        pytest.importorskip('flash_attn')
+        monkeypatch.setenv('FLASH_ATTENTION_DETERMINISTIC', '1')
+
+    cfg = OmegaConf.create(OmegaConf.to_container(model.config))
+    cfg.framework.vlm_attention_mode = 'causal'
+    cfg.framework.qwenvl.attn_implementation = 'flash_attention_2'
+    cfg.framework.reuse_flash_attention_packing = True
+    cfg.framework.action_model.update({'action_horizon': 32, 'action_dim': 20, 'state_dim': 20,
+                                       'state_representation': 'continuous_expert_token'})
+    model = pi05.GroundingPIPI05(cfg).to(device).train()
+    assert model.reuse_flash_attention_packing
+    if device == 'cuda':
+        model.language_model.to(dtype=torch.bfloat16)
+    prefix = torch.randn(24, 61, 32, device=device, requires_grad=True)
+    mask = torch.arange(61, device=device)[None] >= torch.arange(24, device=device)[:, None]
+    mask[0, 20] = False
+    actions, time = torch.randn(24, 32, 20, device=device), torch.rand(24, device=device)
+    state = torch.randn(24, 20, device=device)
+    unpad = Mock(wraps=flash._get_unpad_data)
+    monkeypatch.setattr(flash, '_get_unpad_data', unpad)
+
+    def run(reuse):
+        model.reuse_flash_attention_packing = reuse
+        model.zero_grad(set_to_none=True)
+        prefix.grad = None
+        unpad.reset_mock()
+        with torch.autocast(device, dtype=torch.bfloat16, enabled=device == 'cuda'):
+            out = model.velocity(prefix, mask, actions, time, state=state)
+        out.float().square().sum().backward()
+        grads = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+        return out.detach(), prefix.grad.clone(), grads, unpad.call_count
+
+    reference, dx, grads, original_calls = run(False)
+    actual, actual_dx, actual_grads, cached_calls = run(True)
+    assert cached_calls == 2 < original_calls
+    assert torch.equal(actual, reference) and torch.equal(actual_dx, dx)
+    assert actual_grads.keys() == grads.keys()
+    assert all(torch.equal(actual_grads[name], grad) for name, grad in grads.items())
+
+
 def test_pi05_training_serving_state_normalization(monkeypatch):
     from deployment.model_server import policy_norm_processor as norm
     stats = {kind: {name: value for name, value in {
