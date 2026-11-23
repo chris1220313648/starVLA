@@ -8,7 +8,7 @@ from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_dataset import Rob
 
 
 def validate(args):
-    from examples.simBenchmarks.Robotwin.train_files.groundingpi_robotwin import prepare, config, validation_path
+    from examples.simBenchmarks.Robotwin.train_files.groundingpi_robotwin import prepare, config, history_contract, validation_path
     manifest = prepare(args)
     episodes = manifest['episodes']
     counts = Counter(ep['task'] for ep in episodes)
@@ -38,14 +38,15 @@ def validate(args):
         if not cot_eligible_frames:
             raise ValueError('CoT training requires labelled frames')
     separate = getattr(args, 'image_input_mode', 'composite') == 'separate'
-    history_cfg = config(args).datasets.vla_data
-    history = int(history_cfg.get('history_frames', 0))
-    padding = history_cfg.get('history_padding', 'current_in_place')
-    report_padding = 'current' if padding == 'current_in_place' else padding
-    history_contract = dict(frames=history, stride=int(history_cfg.get('history_stride', 40)), include_first=True, pad=report_padding, cot_target='current' if args.with_cot else None) if history else None
+    history = history_contract(config(args).datasets.vla_data, args)
     expected_images = 5 if history else 3 if separate else 1
     expected_size = (320, 240) if separate else (320, 384)
     expected_cot_frame = 'head_camera_320x240_v1' if separate else 'composite_320x384_v1'
+    online = getattr(args, 'cot_profile', '') == 'language_action'
+    if online:
+        expected_cot_frame = 'world_eef_language_action_v1'
+        cot_eligible_frames = manifest['cot_eligible_frames']
+        assert cot_eligible_frames == len(dataset)
     # Include episode tails to check padding/masking as well as starts.
     starts = [0, *dataset.ends[:-1]]
     chosen = set(map(int, np.linspace(0, len(starts) - 1, args.sample_episodes, dtype=int)))
@@ -70,6 +71,8 @@ def validate(args):
             assert np.isfinite(row['state']).all() and np.isfinite(row['action']).all()
             if getattr(args, 'instruction_source', 'default') == 'seen':
                 assert row['lang'] == dataset.episodes[i]['seen_instructions'][0]
+            if online:
+                assert row['cot'].startswith('Left arm: ') and '. Right arm: ' in row['cot']
             if row.get('cot') is not None:
                 assert 'cot_image' not in row and row['cot_coordinate_frame'] == expected_cot_frame
                 assert row['cot_metadata']['answer_available']
@@ -82,7 +85,7 @@ def validate(args):
         raise ValueError(f'Expected {expected_images} equally sized image token grids, got {tokens}')
     write_json(validation_path(args), dict(passed=True, manifest=manifest, tasks=counts,
         sampled_episodes=len(chosen), visual_tokens=tokens, cot_eligible_frames=cot_eligible_frames,
-        model_contract=dict(history=history_contract, image_size=[240, 320] if separate else [384, 320], image_count=expected_images,
+        model_contract=dict(history=history, image_size=[240, 320] if separate else [384, 320], image_count=expected_images,
                             image_layout='head_left_wrist_right_separate' if separate else 'head_top_wrists_bottom',
                             cot_coordinate_frame=expected_cot_frame if args.with_cot else None,
                             state_shape=[1, 20], action_shape=[32, 20])))

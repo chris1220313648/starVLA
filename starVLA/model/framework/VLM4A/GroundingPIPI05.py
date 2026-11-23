@@ -103,7 +103,7 @@ class GroundingPIPI05(baseframework):
             raise ValueError('CoT supervision and knowledge insulation cannot be combined')
         self.cot_training_mode = str(self.config.framework.get('cot_training_mode', 'legacy'))
         self.cot_profile = str(self.config.framework.get('cot_profile', 'groundingpi_target_only'))
-        if self.cot_profile not in ('groundingpi_target_only', 'groundingpi_extended'):
+        if self.cot_profile not in ('groundingpi_target_only', 'groundingpi_extended', 'language_action'):
             raise ValueError('Unsupported cot_profile')
         if data_cfg.get('cot_profile', self.cot_profile) != self.cot_profile:
             raise ValueError('Dataset and model cot_profile disagree')
@@ -431,6 +431,8 @@ class GroundingPIPI05(baseframework):
             raise ValueError('CoT training requires an explicit coordinate-aware mode')
         coordinate_frame = ('composite_320x384_v1' if self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1')
                             else 'head_camera_320x240_v1')
+        if self.cot_profile == 'language_action':
+            coordinate_frame = 'world_eef_language_action_v1'
         if any(e.get('cot') and e.get('cot_coordinate_frame') != coordinate_frame for e in examples):
             raise ValueError(f'CoT labels must use {coordinate_frame} coordinates')
         inputs = self._prefix_inputs(examples, solutions=[e.get('cot') for e in examples])

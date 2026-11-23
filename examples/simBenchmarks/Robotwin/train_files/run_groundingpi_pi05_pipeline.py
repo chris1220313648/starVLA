@@ -49,7 +49,7 @@ def main():
     parser.add_argument('--dataset-kind', choices=('robotwin', 'robodojo'), default='robotwin')
     parser.add_argument('--include-random', action='store_true', help='Train on both clean and random EEF transitions')
     parser.add_argument('--with-cot', action='store_true')
-    parser.add_argument('--cot-profile', choices=('groundingpi_target_only', 'groundingpi_extended'), default='groundingpi_target_only')
+    parser.add_argument('--cot-profile', choices=('groundingpi_target_only', 'groundingpi_extended', 'language_action'), default='groundingpi_target_only')
     parser.add_argument('--image-input-mode', choices=('composite', 'separate'), default='composite')
     parser.add_argument('--train-only', action='store_true', help='Verify the final checkpoint and stop without evaluation')
     parser.add_argument('--cot-root', type=Path, default=Path(
@@ -82,8 +82,9 @@ def main():
         parser.error('--include-random requires an EEF LeRobot dataset without CoT')
     if args.with_cot and not args.eef:
         parser.error('--with-cot requires --eef')
-    if args.cot_profile == 'groundingpi_extended' and (not args.with_cot or args.dataset_root is None or args.image_input_mode != 'composite'):
-        parser.error('Extended CoT requires --with-cot, --dataset-root and composite images')
+    if args.cot_profile in ('groundingpi_extended', 'language_action') and (
+            not args.with_cot or args.dataset_root is None or args.image_input_mode != 'composite'):
+        parser.error(f'{args.cot_profile} requires --with-cot, --dataset-root and composite images')
     if args.instruction_source == 'seen' and args.dataset_root is None:
         parser.error('--instruction-source seen requires --dataset-root')
     if args.image_input_mode == 'separate' and (not args.eef or args.dataset_root is None):
@@ -179,7 +180,9 @@ def main():
         if args.include_random:
             extra.append('--include-random')
         if args.dataset_root is not None or args.with_cot:
-            extra += ['--cot-root', str(args.cot_root), '--cot-loss-weight', str(args.cot_loss_weight)]
+            if args.cot_profile != 'language_action':
+                extra += ['--cot-root', str(args.cot_root)]
+            extra += ['--cot-loss-weight', str(args.cot_loss_weight)]
         if args.with_cot:
             extra.append('--with-cot')
         if args.cot_profile != 'groundingpi_target_only':

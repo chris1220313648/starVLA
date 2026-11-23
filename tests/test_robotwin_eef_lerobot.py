@@ -188,6 +188,45 @@ def test_extended_config_and_guarded_launch(extended_sources):
         runner.config(args)
 
 
+def test_online_language_action_uses_raw_valid_episode_targets(sources):
+    root, _, cache = sources
+    index = prepare(root, cache, cot_profile='language_action')
+    assert index['cot_root'] is None and index['cot_eligible_frames'] == index['total_samples']
+    dataset = RobotwinEEFLeRobotDataset(SimpleNamespace(data_root_dir=cache, cot_profile='language_action'),
+                                        training=False)
+    for i, valid, distance in ((0, 3, 300), (2, 1, 100), (3, 2, 200)):
+        row = dataset[i]
+        assert row['action_mask'].sum() == valid
+        assert row['cot'] == f'Left arm: move forward {distance} cm, close gripper. Right arm: close gripper'
+        assert row['cot_coordinate_frame'] == 'world_eef_language_action_v1'
+    with pytest.raises(ValueError, match='source changed'):
+        prepare(root, cache)
+
+
+def test_language_action_world_axes_and_grippers():
+    from scipy.spatial.transform import Rotation
+    from examples.simBenchmarks.Robotwin.train_files.robotwin_language_action import describe_language_action
+    poses = np.zeros((2, 2, 10))
+    poses[1, 0, :3] = [-0.02, 0.014, 0.03]
+    poses[1, 1, :3] = [0.02, -0.014, -0.03]
+    poses[:, :, 9] = [[1, 0], [0.49, 0.51]]
+    start = Rotation.from_euler('z', 179, degrees=True)
+    # Applying a world-X increment to an already rotated arm tests multiplication order.
+    ends = [Rotation.from_euler('xyz', [22, -12, 32], degrees=True) * start,
+            Rotation.from_euler('z', -169, degrees=True)]
+    for i, end in enumerate(ends):
+        for frame, rotation in enumerate((start, end)):
+            poses[frame, i, 3:9] = rotation.as_matrix()[:, :2].T.flatten()
+    state, action = poses.reshape(2, 20)
+    intermediate = state.copy()
+    intermediate[3:9] = (Rotation.from_euler('y', 70, degrees=True) * start).as_matrix()[:, :2].T.flatten()
+    assert describe_language_action(state, np.stack((intermediate, action))) == (
+        'Left arm: move back 2 cm, move up 3 cm, move left 1 cm, tilt left 20 degrees, '
+        'tilt forward 10 degrees, rotate counterclockwise 30 degrees, close gripper. '
+        'Right arm: move forward 2 cm, move down 3 cm, move right 1 cm, '
+        'rotate counterclockwise 10 degrees, open gripper')
+
+
 def test_loading_alignment_padding_images_and_optional_cot(sources):
     root,cot,cache=sources
     index=prepare(root,cache,cot)
@@ -663,6 +702,24 @@ def test_extended_joint_gradients_and_action_isolation(cot_model):
         missing, _, _ = model._cot_velocity([dict(row, cot=None)], noisy, time)
     for actual in (second, missing):
         torch.testing.assert_close(first, actual, atol=1e-6, rtol=1e-5)
+
+
+def test_language_action_answers_do_not_condition_history_actions(cot_model):
+    from examples.simBenchmarks.Robotwin.train_files.robotwin_language_action import PROMPT
+    model = cot_model.eval()
+    model.cot_training_mode = 'history_canvas_v1'
+    model.cot_profile = 'language_action'
+    model.cot_prompt = PROMPT
+    row = dict(sample(), cot='Left arm: move up 2 cm, open gripper. Right arm: close gripper',
+               cot_coordinate_frame='world_eef_language_action_v1')
+    row['image'] *= 5
+    noisy, time = torch.randn(1, 3, 2), torch.tensor([.5])
+    with torch.no_grad():
+        expected, loss, count = model._cot_velocity([row], noisy, time)
+        assert torch.isfinite(loss) and loss > 0 and count == 1
+        for answer in ('Left arm: close gripper. Right arm: move right 3 cm, open gripper', None):
+            actual, _, _ = model._cot_velocity([dict(row, cot=answer)], noisy, time)
+            torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
 
 
 def test_text_causality_and_prefix_isolation(cot_model):
