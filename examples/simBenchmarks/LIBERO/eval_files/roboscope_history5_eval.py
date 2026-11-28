@@ -1,6 +1,7 @@
 """Smoke-test the history policy, then evaluate all four suites. Rerun to resume."""
 import argparse
 import fcntl
+import hashlib
 import json
 import os
 import subprocess
@@ -21,6 +22,18 @@ from roboscope_kit.runtime.benchmarks.libero_plus.factory import LIBERO_PLUS_TAS
 
 RUN = "groundingpipi05_libero_four_h32_history5_stride40_nocot_rgb_aug_causal_flash2_e10_b24_20261127_064057"
 CHECKPOINT = STARVLA / "playground/Checkpoints" / RUN / "final_model/pytorch_model.pt"
+
+
+def record_checkpoint(output):
+    run = CHECKPOINT.parents[1]
+    identity = {"checkpoint": str(CHECKPOINT), "seed": 7}
+    for path in (CHECKPOINT, run / "config.yaml", run / "dataset_statistics.json"):
+        with path.open("rb") as stream:
+            identity[path.name] = hashlib.file_digest(stream, "sha256").hexdigest()
+    path = output / "provenance.json"
+    if path.is_file() and json.loads(path.read_text()) != identity:
+        raise ValueError(f"Saved results belong to different weights or normalization data: {output}")
+    atomic_json(path, identity)
 
 
 def resume_initializer(previous, suite):
@@ -118,6 +131,7 @@ def main():
     output.mkdir(exist_ok=True, parents=True)
     lock = (output / "run.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    record_checkpoint(output)
     sim = ROOT / "simulation" / ("LIBERO-plus" if plus else "LIBERO")
     sim_python = ROOT / "envs" / ("libero-plus" if plus else "libero") / "bin/python"
     os.environ.update(
