@@ -6,6 +6,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -17,7 +18,8 @@ SDK = KIT / "packages/roboscope-kit/src"
 sys.path.insert(0, str(SDK))
 from roboscope_kit.runtime.benchmark.cli import main as evaluate
 from roboscope_kit.runtime.benchmark.queue import WorkQueue, atomic_json, item_filename
-from roboscope_kit.runtime.benchmarks.libero.adapter import write_libero_config
+from roboscope_kit.runtime.benchmarks.libero.adapter import LiberoBenchmarkAdapter, write_libero_config
+from roboscope_kit.runtime.benchmarks.libero_plus.adapter import LiberoPlusBenchmarkAdapter
 from roboscope_kit.runtime.benchmarks.libero_plus.factory import LIBERO_PLUS_TASK_COUNTS
 
 RUN = "groundingpipi05_libero_four_h32_history5_stride40_nocot_rgb_aug_causal_flash2_e10_b24_20261127_064057"
@@ -109,7 +111,18 @@ def run_suite(bench, suite, smoke, gpus, output, episodes):
         "--episodes", str(episodes), "--concurrency", str(len(gpus)), "--replicas", str(len(gpus))
     ]
     print(f"Starting {bench}/{label}, expected {expected} episodes. Logs in {attempt}", flush=True)
-    with patch.object(WorkQueue, "initialize", resume_initializer([] if smoke else previous, suite)):
+    adapter = LiberoPlusBenchmarkAdapter if bench == "libero_plus" else LiberoBenchmarkAdapter
+    native_worker = adapter.worker_process
+
+    def worker_process(self, context):
+        spec = native_worker(self, context)
+        python, flag, module, *args = spec.command
+        if (flag, module) != ("-m", "roboscope_kit.runtime.benchmarks.libero.worker"):
+            raise ValueError(f"Unexpected RoboScope worker entry point: {spec.command[:3]}")
+        return replace(spec, command=(python, "-X", "faulthandler", str(HERE / "roboscope_history5_worker.py"), *args))
+
+    with patch.object(WorkQueue, "initialize", resume_initializer([] if smoke else previous, suite)), \
+            patch.object(adapter, "worker_process", worker_process):
         if evaluate(command):
             raise RuntimeError(f"RoboScope evaluation failed in {attempt}")
     return read_result(attempt)
