@@ -45,7 +45,7 @@ Transformers fork 和 FlashAttention2，统一通过 GroundingPI 专用安装脚
 新机器的完整环境准备步骤见下方“RoboScope 推理与评测”。
 
 本机已有模型环境时可直接使用 `../../envs/starvla/bin/python`。新建环境时，先准备包含
-`third_party/manifest.json` 及依赖归档的 GroundingPI 源码目录，并配置网络代理与 `uv`：
+`third_party/manifest.json` 及依赖归档的 GroundingPI 源码目录，并安装 `uv`：
 
 ```bash
 ENV_DIR=/path/to/new/starvla-env \
@@ -150,7 +150,7 @@ bash examples/simBenchmarks/Robotwin/train_files/run_groundingpi_pi05_eef_lerobo
 ### 1. 准备工作区与代码
 
 使用 Linux x86_64 GPU 主机，先准备 NVIDIA 驱动及 Vulkan、CUDA Toolkit（含 `nvcc`）、
-`git`、`rsync`、`curl`、`unzip`、编译工具、`uv`，以及 `conda` 或 `micromamba`。
+`git`、`curl`、`unzip`、编译工具、`uv`，以及 `conda` 或 `micromamba`。
 下面的变量在同一个终端中使用，`WORKSPACE` 设置为绝对路径：
 
 ```bash
@@ -181,22 +181,13 @@ mkdir -p "$WORKSPACE/project" "$WORKSPACE/envs" "$WORKSPACE/simulation" "$WORKSP
 └── experiments/                 # checkpoint、缓存和评测结果
 ```
 
-**history5 代码版本：**2026-12-01 检查时，StarVLA 与 RoboScope-Kit 的远程分支尚未同步本工作区的 history5 改动。
-本工作区的 RoboScope-Kit 提交为 `12a3dd1`，包含历史帧、动作缓存和 checkpoint 历史填充配置支持。
-新机器先从训练工作区同步 StarVLA 和 RoboScope-Kit，包括 Git 记录及本地代码改动；环境在新机器上重新安装。
-将 `SOURCE_HOST` 替换为可通过 SSH 访问的源主机。
-在团队服务器上访问 GitHub、Hugging Face 前使用 `proxy intl`；国内源使用 `proxy cn`。
-若当前终端没有 `proxy` 命令，先执行 `source /etc/profile.d/99-default-proxy.sh`。
+克隆以下分支，获取 history5 训练、推理和自动调优支持：
 
 ```bash
-SOURCE_HOST=user@source-server
-SOURCE_WORKSPACE=/share/project/robot-rfm/robot-exp/usr/cjy
-
-rsync -a --exclude='/playground/' --exclude='/wandb/' --exclude='/logs/' \
-  --exclude='/.venv/' --exclude='__pycache__/' --exclude='.pytest_cache/' \
-  "$SOURCE_HOST:$SOURCE_WORKSPACE/project/starVLA/" "$STARVLA_ROOT/"
-rsync -a --exclude='/.venv/' --exclude='__pycache__/' --exclude='.pytest_cache/' \
-  "$SOURCE_HOST:$SOURCE_WORKSPACE/project/RoboScope-Kit/" "$KIT/"
+git clone --branch starvla-local-20261109 \
+  https://github.com/chris1220313648/starVLA.git "$STARVLA_ROOT"
+git clone --branch groundingpi-local-20261109 \
+  https://github.com/chris1220313648/RoboScope-Kit.git "$KIT"
 git clone --branch groundingpi-local-20261109 \
   https://github.com/chris1220313648/GroundingPI.git "$WORKSPACE/project/GroundingPI"
 cd "$STARVLA_ROOT"
@@ -208,7 +199,7 @@ cd "$STARVLA_ROOT"
 
 ### 2. 安装模型、SDK 和仿真环境
 
-模型环境使用本仓库的专用安装脚本；SDK 从刚同步的 RoboScope-Kit 源码安装。
+模型环境使用本仓库的专用安装脚本；SDK 从克隆的 RoboScope-Kit 源码安装。
 以下命令在新环境目录中执行，已有对应环境时可跳过：
 
 ```bash
