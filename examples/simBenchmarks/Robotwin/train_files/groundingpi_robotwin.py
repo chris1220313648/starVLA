@@ -134,6 +134,10 @@ def config(args):
             getattr(args, 'dataset_root', None) is None or getattr(args, 'image_input_mode', 'composite') != 'composite' or
             cfg.datasets.vla_data.get('history_frames', 0)):
         raise ValueError('Extended CoT requires pi05_eef LeRobot composite images without history')
+    if getattr(args, 'detach_action_prefix', False):
+        if framework != 'pi05_eef' or not getattr(args, 'with_cot', False):
+            raise ValueError('detach_action_prefix requires pi05_eef with CoT supervision')
+        cfg.framework.detach_action_prefix = True
     if getattr(args, "knowledge_insulation", False):
         if framework != "pi05":
             raise ValueError("Knowledge insulation requires pi05")
@@ -509,6 +513,8 @@ def train(args):
         guarded += ['--config-yaml', str(args.config_yaml.resolve())]
     if getattr(args, 'knowledge_insulation', False):
         guarded.append('--knowledge-insulation')
+    if getattr(args, 'detach_action_prefix', False):
+        guarded.append('--detach-action-prefix')
     guarded += ['--color-jitter', str(getattr(args, 'color_jitter', 0.0))]
     if getattr(args, 'filter_static_segments', False):
         guarded.append('--filter-static-segments')
@@ -533,6 +539,7 @@ def main():
     parser.add_argument('command', choices=['prepare','validate','train'])
     parser.add_argument('--framework', choices=('pi_v3', 'pi05', 'pi05_eef'), default='pi_v3')
     parser.add_argument('--knowledge-insulation', action='store_true')
+    parser.add_argument('--detach-action-prefix', action='store_true', help='Isolate FM gradients; train the VLM with CoT')
     parser.add_argument('--config-yaml', type=Path)
     parser.add_argument('--color-jitter', type=float, default=None)
     parser.add_argument('--filter-static-segments', action='store_true')

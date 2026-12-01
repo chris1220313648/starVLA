@@ -615,12 +615,23 @@ def test_single_visual_and_language_pass(cot_model):
     torch.testing.assert_close(output['total_loss'], output['action_loss'] + .1*output['cot_loss'])
 
 
-def test_joint_gradients_and_empty_batches(cot_model):
-    model=cot_model.train()
+@pytest.mark.parametrize('detach_prefix', [False, True])
+@pytest.mark.parametrize('checkpointing', [False, True])
+def test_joint_gradients_and_empty_batches(cot_model, detach_prefix, checkpointing):
+    cfg = OmegaConf.create(OmegaConf.to_container(cot_model.config))
+    cfg.framework.detach_action_prefix = detach_prefix
+    cfg.framework.cot_loss_weight = .1
+    model = pi05.GroundingPIPI05(cfg).train()
+    model.gradient_checkpointing = checkpointing
     output=shared_output(model,[sample(),sample(False)])
+    torch.testing.assert_close(output['total_loss'], output['action_loss'] + .1 * output['cot_loss'])
     output['action_loss'].backward()
-    assert model.language_model.layers[0].self_attn.k_proj.weight.grad.abs().sum()>0
+    if detach_prefix:
+        assert all(p.grad is None for p in model.qwen_vl_interface.parameters())
+    else:
+        assert model.language_model.layers[0].self_attn.k_proj.weight.grad.abs().sum()>0
     assert model.action_model.action_out_proj.weight.grad.abs().sum()>0
+    assert model.action_model.state_encoder[-1].weight.grad.abs().sum()>0
     model.zero_grad(set_to_none=True)
     output=shared_output(model,[sample(),sample(False)])
     output['cot_loss'].backward()
@@ -636,6 +647,19 @@ def test_joint_gradients_and_empty_batches(cot_model):
     assert model.qwen_vl_interface.model.lm_head.weight.grad.abs().sum()==0
     assert model.language_model.norm.weight.grad is not None
     assert torch.isfinite(output['action_loss'])
+    model.zero_grad(set_to_none=True)
+    shared_output(model, [sample(False)])['total_loss'].backward()
+    assert model.action_model.action_out_proj.weight.grad.abs().sum() > 0
+    if detach_prefix:
+        assert all(p.grad is None or not p.grad.any() for p in model.qwen_vl_interface.parameters())
+
+
+def test_detach_action_prefix_requires_cot(cot_model):
+    cfg = OmegaConf.create(OmegaConf.to_container(cot_model.config))
+    cfg.framework.detach_action_prefix = True
+    cfg.framework.cot_loss_weight = 0
+    with pytest.raises(ValueError, match='requires CoT supervision'):
+        pi05.GroundingPIPI05(cfg)
 
 
 def test_assistant_loss_masks_prefix(cot_model):
@@ -664,8 +688,10 @@ def test_cot_ddp_token_normalization(cot_model,monkeypatch):
     assert count==2
 
 
-def test_answers_never_condition_actions_and_cache_matches(cot_model):
+@pytest.mark.parametrize('detach_prefix', [False, True])
+def test_answers_never_condition_actions_and_cache_matches(cot_model, detach_prefix):
     model=cot_model.eval()
+    model.detach_action_prefix = detach_prefix
     row=sample()
     noisy,time=torch.randn(1,3,2),torch.tensor([.5])
     with torch.no_grad():
@@ -741,9 +767,12 @@ def test_text_causality_and_prefix_isolation(cot_model):
         torch.testing.assert_close(attention, mask)
 
 
-def test_shared_checkpoint_contract_and_legacy_inference(cot_model):
+@pytest.mark.parametrize('detach_prefix', [False, True])
+def test_shared_checkpoint_contract_and_legacy_inference(cot_model, detach_prefix):
     model=cot_model.eval()
+    model.config.framework.detach_action_prefix = model.detach_action_prefix = detach_prefix
     restored=pi05.GroundingPIPI05(model.config).eval()
+    assert restored.detach_action_prefix == detach_prefix
     restored.load_state_dict(model.state_dict(),strict=True)
     noise=np.ones((1,3,2),np.float32)
     np.testing.assert_array_equal(model.predict_action([sample()],noise=noise,num_inference_steps=2)['normalized_actions'],
@@ -754,6 +783,7 @@ def test_shared_checkpoint_contract_and_legacy_inference(cot_model):
     exported=tracked.export_accessed_config()['framework']
     assert exported['cot_training_mode']=='shared_canvas_v1' and exported['cot_prompt']==COMPOSITE_COT_PROMPT
     assert exported['vlm_attention_mode'] == model.vlm_attention_mode
+    assert exported['detach_action_prefix'] == detach_prefix
     legacy=OmegaConf.create(OmegaConf.to_container(model.config))
     del legacy.framework.cot_training_mode
     del legacy.framework.cot_prompt
@@ -930,8 +960,8 @@ def test_history_config_padding_and_prompt(tmp_path, padding):
 
 
 @pytest.mark.parametrize('padding', [None, 'current_at_end'])
-@pytest.mark.parametrize('with_cot', [False, True])
-def test_history_launch_requires_matching_padding_report(sources, padding, with_cot):
+@pytest.mark.parametrize(('with_cot', 'detach_prefix'), [(False, False), (True, False), (True, True)])
+def test_history_launch_requires_matching_padding_report(sources, padding, with_cot, detach_prefix):
     from examples.simBenchmarks.Robotwin.train_files import groundingpi_robotwin as runner
     root, cot, cache = sources
     template = OmegaConf.load(runner.HERE / 'groundingpipi05_eef_history5_stride40.yaml')
@@ -940,6 +970,7 @@ def test_history_launch_requires_matching_padding_report(sources, padding, with_
     template_path = cache.parent / 'history.yaml'
     OmegaConf.save(template, template_path)
     args = SimpleNamespace(framework='pi05_eef', dataset_root=root, cot_root=cot, with_cot=with_cot,
+                           detach_action_prefix=detach_prefix,
                            cot_loss_weight=.1, instruction_source='seen', config_yaml=template_path,
                            data_root=cache, raw_data=cache.parent/'raw', model=cache.parent/'model',
                            output=cache.parent/'run', batch_size=2, workers=0, steps=3, gpus=1,
@@ -962,6 +993,8 @@ def test_history_launch_requires_matching_padding_report(sources, padding, with_
     saved = OmegaConf.load(args.output/'launch.yaml')
     assert saved.datasets.vla_data.history_padding == (padding or 'current_in_place')
     assert saved.datasets.vla_data.with_cot == with_cot
+    assert saved.framework.get('detach_action_prefix', False) == detach_prefix
+    assert ('--detach-action-prefix' in (args.output/'launch_command.sh').read_text()) == detach_prefix
     if not with_cot:
         assert saved.datasets.vla_data.cot_root is None
         assert saved.framework.cot_loss_weight == 0

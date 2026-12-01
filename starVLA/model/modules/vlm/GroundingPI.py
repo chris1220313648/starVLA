@@ -57,14 +57,14 @@ def expand_image_tokens(prompt, counts, image_token="<|image_pad|>"):
     return parts[0] + "".join(image_token * n + tail for n, tail in zip(counts, parts[1:]))
 
 
-def collate_history_images(examples, *, image_processor):
+def collate_history_images(examples, *, image_processor, image_size=(320, 384)):
     """Run the native CPU image processor in the loader workers, after augmentation."""
     batch = []
     for example in examples:
         sample = example.copy()
         views = sample.pop("image")
-        if len(views) != 5 or any(image.size != (320, 384) for image in views):
-            raise ValueError("Canvas CoT requires 5 320x384 composites per sample")
+        if len(views) != 5 or any(image.size != image_size for image in views):
+            raise ValueError(f"History requires 5 {image_size} composites per sample")
         features = image_processor(images=views, return_tensors="pt")
         sample["pixel_values"] = features["pixel_values"]
         # The tokenizer needs the small grids on the CPU even after Accelerate

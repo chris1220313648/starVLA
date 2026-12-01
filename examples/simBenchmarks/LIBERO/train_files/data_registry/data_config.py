@@ -185,3 +185,18 @@ for _suite in _LIBERO_V3_SUITES:
     DATASET_NAMED_MIXTURES[f'groundingpi_pi05_{_suite}'] = [(_suite, 1.0, 'groundingpi_pi05_franka')]
 for _name, _suites in [('four', _LIBERO_V3_SUITES[:4]), ('five', _LIBERO_V3_SUITES)]:
     DATASET_NAMED_MIXTURES[f'groundingpi_pi05_{_name}'] = [(s, 1.0, 'groundingpi_pi05_franka') for s in _suites]
+
+
+class GroundingPIHistoryDataConfig(GroundingPIV3GoalDataConfig):
+    action_indices = list(range(32))
+
+    def make_dataset(self, dataset_name, **kwargs):
+        from examples.simBenchmarks.LIBERO.train_files.libero_history_dataset import LiberoHistoryDataset
+        return LiberoHistoryDataset(**kwargs)
+
+
+ROBOT_TYPE_CONFIG_MAP['groundingpi_pi05_history_franka'] = GroundingPIHistoryDataConfig()
+for _name, _suites in [('four', _LIBERO_V3_SUITES[:4]), ('five', _LIBERO_V3_SUITES)] + [
+        (suite, (suite,)) for suite in _LIBERO_V3_SUITES]:
+    DATASET_NAMED_MIXTURES[f'groundingpi_pi05_history_{_name}'] = [
+        (suite, 1.0, 'groundingpi_pi05_history_franka') for suite in _suites]

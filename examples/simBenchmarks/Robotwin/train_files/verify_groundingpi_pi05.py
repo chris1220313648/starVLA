@@ -24,6 +24,7 @@ from starVLA.model.framework.base_framework import baseframework
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--run', type=Path, required=True)
+    parser.add_argument('--checkpoint-step', type=int, help='Verify a completed periodic checkpoint at this step')
     args = parser.parse_args()
     run = args.run.resolve()
     cfg = OmegaConf.load(run / 'config.full.yaml')
@@ -46,6 +47,11 @@ def main():
         dataset = get_vla_dataset(cfg.datasets.vla_data)
         samples = [part[0] for part in dataset.datasets]
     checkpoint = run / 'final_model/pytorch_model.pt'
+    expected_step = int(cfg.trainer.max_train_steps)
+    if args.checkpoint_step is not None:
+        expected_step = args.checkpoint_step
+        checkpoint = run / 'checkpoints' / f'steps_{expected_step}_pytorch_model.pt'
+        assert any(json.loads(row)['steps'] == expected_step for row in (run / 'summary.jsonl').read_text().splitlines())
     action_cfg = cfg.framework.action_model
     expected_dim = 20 if eef else 14
     assert action_cfg.state_dim == expected_dim and action_cfg.action_dim == expected_dim
@@ -98,8 +104,10 @@ def main():
     actual = restored.predict_action(inference_samples, noise=noise)['normalized_actions']
     np.testing.assert_allclose(reference, actual, atol=1e-5, rtol=1e-5)
     health = [json.loads(row) for row in (run / 'health.jsonl').read_text().splitlines()]
+    if args.checkpoint_step is not None:
+        health = [row for row in health if row['step'] <= expected_step]
     last = health[-1]
-    assert last['step'] == int(cfg.trainer.max_train_steps)
+    assert last['step'] == expected_step
     expected_ranks = OmegaConf.load(run / 'accelerate.yaml').num_processes
     assert len(last['ranks']) == expected_ranks
     for rank in last['ranks']:
@@ -107,10 +115,11 @@ def main():
         assert all(rank['representative_parameters_updated'].values()), rank
         assert all(value > 0 and np.isfinite(value) for value in rank['representative_grad_norms'].values()), rank
     isolation = None
-    if restored.knowledge_insulation:
+    if restored.knowledge_insulation or restored.detach_action_prefix:
         restored.train()
         isolation = {}
-        for loss_name in ('action_loss', 'fast_token_loss'):
+        loss_names = ('action_loss', 'fast_token_loss') if restored.knowledge_insulation else ('action_loss',)
+        for loss_name in loss_names:
             restored.zero_grad(set_to_none=True)
             with torch.autocast('cuda', dtype=torch.bfloat16):
                 losses = restored(samples[:1])
@@ -155,8 +164,13 @@ def main():
         assert head_grad is not None and head_grad.abs().max() > 0 and backbone_has_grad
         assert all(p.grad is None for p in restored.action_model.parameters())
         cot_gradients = dict(backbone_has_grad=True, language_head_has_grad=True, expert_has_grad=False)
+        if restored.detach_action_prefix:
+            isolation['cot_loss'] = cot_gradients
         restored.zero_grad(set_to_none=True)
     metrics = [json.loads(row) for row in (run / 'metrics.jsonl').read_text().splitlines()]
+    if args.checkpoint_step is not None:
+        metrics = [row for row in metrics if row['step'] <= expected_step]
+        assert metrics[-1]['step'] == expected_step
     assert all(np.isfinite(row['action_dit_loss']) for row in metrics)
     if restored.cot_loss_weight:
         assert all(np.isfinite(row['cot_loss']) and np.isfinite(row['total_loss']) for row in metrics)
@@ -166,6 +180,7 @@ def main():
                   vlm_attention_mode=attention_mode, attn_implementation=restored.attn_implementation,
                   cot_profile=cfg.framework.get('cot_profile', 'groundingpi_target_only'),
                   samples=len(samples), output_shape=list(actual.shape), knowledge_insulation_gradients=isolation,
+                  detach_action_prefix=restored.detach_action_prefix,
                   cot_gradients=cot_gradients,
                   reload_max_abs_error=float(np.max(np.abs(reference-actual))),
                   cached_full_max_abs_error=cache_error, condition_max_abs_change=changes,

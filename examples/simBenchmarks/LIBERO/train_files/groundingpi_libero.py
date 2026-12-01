@@ -96,18 +96,19 @@ def run_logged(command, log, env):
 def train(args):
     import torch
     from omegaconf import OmegaConf
-    if importlib.util.find_spec('deepspeed') is None:
+    validate_only = args.command == 'validate'
+    if not validate_only and importlib.util.find_spec('deepspeed') is None:
         raise RuntimeError('Install DeepSpeed in the starvla environment; see README_groundingpi.md')
     count = torch.cuda.device_count()
     gpus = args.gpus or count
-    if gpus < 1 or gpus > count:
+    if gpus < 1 or (not validate_only and gpus > count):
         raise ValueError(f'Requested {gpus} GPUs; visible: {count}')
     prepare(args)
     output = args.output.resolve()
     if (output / 'config.full.yaml').exists():
         raise FileExistsError(f'Refusing to overwrite an existing training run: {output}')
     output.mkdir(parents=True, exist_ok=True)
-    cfg = OmegaConf.load(HERE / (FRAMEWORKS[args.framework] + '.yaml'))
+    cfg = OmegaConf.load(args.config_yaml or HERE / (FRAMEWORKS[args.framework] + '.yaml'))
     cfg.run_root_dir, cfg.run_id = str(output.parent), output.name
     cfg.framework.qwenvl.base_vlm = str(args.model.resolve())
     cfg.framework.action_model.fast_tokenizer = str(args.fast_tokenizer.resolve())
@@ -117,7 +118,8 @@ def train(args):
         raise FileNotFoundError(args.fast_tokenizer)
     cfg.datasets.vla_data.data_root_dir = str(args.data_root.resolve())
     if args.framework == 'pi05':
-        cfg.datasets.vla_data.data_mix = 'groundingpi_pi05_' + args.mix
+        history = bool(cfg.datasets.vla_data.get('history_frames', 0))
+        cfg.datasets.vla_data.data_mix = ('groundingpi_pi05_history_' if history else 'groundingpi_pi05_') + args.mix
     elif args.framework == 'pi_v3':
         if args.mix != 'libero_goal':
             raise ValueError('pi_v3 currently requires --mix libero_goal')
@@ -126,25 +128,46 @@ def train(args):
         cfg.datasets.vla_data.data_mix = mix_name(args.mix)
     cfg.datasets.vla_data.per_device_batch_size = args.batch_size
     cfg.datasets.vla_data.num_workers = args.workers
-    cfg.trainer.max_train_steps = args.steps
-    if args.framework != 'pi_v3':
-        cfg.trainer.num_warmup_steps = min(100, max(1, args.steps // 10))
-    cfg.trainer.save_interval = args.save_interval
-    cfg.trainer.eval_interval = args.steps + 1
-    cfg.trainer.logging_frequency = min(10, args.steps)
-    config_path = output / 'launch.yaml'
-    OmegaConf.save(cfg, config_path)
     # Warm caches before distributed ranks start; also validates all selected suites.
     from starVLA.dataloader.lerobot_datasets import get_vla_dataset
     dataset = get_vla_dataset(cfg.datasets.vla_data, balance_dataset_weights=True)
     for subset in dataset.datasets:
         for index in (0, len(subset) - 1):
             sample = subset[index]
-            assert sample['action'].shape == (16, 7), sample['action'].shape
-            assert len(sample['image']) == 2
-            assert all(image.size == (224, 224) for image in sample['image'])
+            assert sample['action'].shape == (cfg.framework.action_model.action_horizon, 7), sample['action'].shape
+            history = bool(cfg.datasets.vla_data.get('history_frames', 0))
+            assert len(sample['image']) == (5 if history else 2)
+            if history:
+                mask = sample['action_mask']
+                assert mask.shape == sample['action'].shape[:1] and mask.dtype == bool and mask[0]
+            expected_size = tuple(reversed(cfg.datasets.vla_data.obs_image_size))
+            assert all(image.size == expected_size for image in sample['image'])
             if args.framework in ('pi', 'pi_v3', 'pi05'):
                 assert sample['state'].shape == (1, 8)
+    if args.epochs is not None:
+        from accelerate.data_loader import BatchSamplerShard
+        from torch.utils.data import BatchSampler, SequentialSampler
+        sampler = BatchSamplerShard(
+            BatchSampler(SequentialSampler(dataset), args.batch_size, drop_last=False),
+            num_processes=gpus)
+        args.steps = args.epochs * len(sampler)
+        write_json(output / 'training_schedule.json', dict(
+            epochs=args.epochs, samples=len(dataset), per_device_batch_size=args.batch_size,
+            gpus=gpus, steps_per_epoch=len(sampler), max_train_steps=args.steps))
+    cfg.trainer.max_train_steps = args.steps
+    if args.num_warmup_steps is not None:
+        cfg.trainer.num_warmup_steps = args.num_warmup_steps
+    elif args.framework != 'pi_v3':
+        cfg.trainer.num_warmup_steps = min(100, max(1, args.steps // 10))
+    cfg.trainer.save_interval = args.save_interval
+    cfg.trainer.eval_interval = args.steps + 1
+    cfg.trainer.logging_frequency = min(10, args.steps)
+    config_path = output / 'launch.yaml'
+    OmegaConf.save(cfg, config_path)
+    if validate_only:
+        dataset.save_dataset_statistics(output / 'dataset_statistics.json')
+        print(f'Validated data and training config: {config_path}', flush=True)
+        return config_path
     del dataset, subset, sample
     offload = args.cpu_offload or gpus == 1
     ds = json.loads((HERE / ('groundingpi_zero2_offload.json' if offload else 'groundingpi_zero2.json')).read_text())
@@ -355,8 +378,9 @@ def smoke(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('command', choices=('prepare', 'train', 'eval', 'smoke'))
+    parser.add_argument('command', choices=('prepare', 'validate', 'train', 'eval', 'smoke'))
     parser.add_argument('--framework', choices=FRAMEWORKS, default='pi')
+    parser.add_argument('--config-yaml', type=Path)
     parser.add_argument('--raw-data', type=Path, default=RAW)
     parser.add_argument('--data-root', type=Path, default=DATA)
     parser.add_argument('--mix', choices=('four', 'five') + SUITES, default='four')
@@ -366,7 +390,10 @@ def main():
     parser.add_argument('--cpu-offload', action='store_true', help='Always enabled on one GPU')
     parser.add_argument('--batch-size', type=int, default=20)
     parser.add_argument('--workers', type=int, default=2)
-    parser.add_argument('--steps', type=int, default=None)
+    schedule = parser.add_mutually_exclusive_group()
+    schedule.add_argument('--steps', type=int, default=None)
+    schedule.add_argument('--epochs', type=int, default=None, help='Epochs of the Accelerate-sharded training loader')
+    parser.add_argument('--num-warmup-steps', type=int)
     parser.add_argument('--save-interval', type=int, default=1000)
     parser.add_argument('--output', type=Path, default=None)
     parser.add_argument('--train-port', type=int, default=29507)
@@ -386,13 +413,17 @@ def main():
     args.steps = args.steps if args.steps is not None else (100 if args.command == 'smoke' else 10000)
     if args.steps < 1 or args.batch_size < 1 or args.save_interval < 1 or args.trials < 1:
         parser.error('steps, batch-size, save-interval and trials must be positive')
+    if args.epochs is not None and (args.epochs < 1 or args.command not in ('train', 'validate')):
+        parser.error('--epochs must be positive and requires train or validate')
+    if args.workers < 0 or (args.num_warmup_steps is not None and args.num_warmup_steps < 0):
+        parser.error('workers and num-warmup-steps must be nonnegative')
     if args.command == 'eval' and args.checkpoint is None:
         parser.error('eval requires --checkpoint')
     stamp = time.strftime('%Y%m%d_%H%M%S')
     args.output = args.output or ROOT / 'playground/Checkpoints' / f'groundingpi_{args.command}_{args.framework}_{stamp}'
     args.eval_output = args.eval_output or args.output / 'evaluation'
     os.environ.update(environment())
-    {'prepare': prepare, 'train': train, 'eval': evaluate, 'smoke': smoke}[args.command](args)
+    {'prepare': prepare, 'validate': train, 'train': train, 'eval': evaluate, 'smoke': smoke}[args.command](args)
 
 
 if __name__ == '__main__':

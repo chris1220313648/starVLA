@@ -56,12 +56,15 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
             from transformers import AutoProcessor
             from starVLA.model.modules.vlm.GroundingPI import collate_history_images
 
-            if (dataset_py not in ("robotwin_eef_lerobot", "robodojo_eef_lerobot") or cfg.framework.name != "GroundingPIPI05"
+            libero_history = (dataset_py == "lerobot_datasets" and
+                              vla_dataset_cfg.get("image_layout") == "libero_primary_wrist_side_by_side")
+            if ((dataset_py not in ("robotwin_eef_lerobot", "robodojo_eef_lerobot") and not libero_history) or cfg.framework.name != "GroundingPIPI05"
                     or vla_dataset_cfg.get("history_frames", 0) != 4
                     or vla_dataset_cfg.get("image_input_mode", "composite") != "composite"):
                 raise ValueError("preprocess_history_images requires GroundingPI LeRobot history composites")
             processor = AutoProcessor.from_pretrained(cfg.framework.qwenvl.base_vlm, trust_remote_code=True)
-            collate_fn = partial(collate_history_images, image_processor=processor.image_processor)
+            image_size = (448, 224) if libero_history else (320, 384)
+            collate_fn = partial(collate_history_images, image_processor=processor.image_processor, image_size=image_size)
             if (vla_dataset_cfg.get("preprocess_history_text", False)
                     and cfg.framework.get("cot_training_mode") == "history_canvas_v1"
                     and cfg.framework.action_model.get("state_representation") == "continuous_expert_token"):
