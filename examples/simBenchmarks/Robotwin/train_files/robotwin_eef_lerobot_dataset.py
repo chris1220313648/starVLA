@@ -1,4 +1,4 @@
-"""Read EEF20 LeRobot v3 and attach optional source-aligned grounding labels."""
+"""Read EEF20 LeRobot v3 with optional grounding or online language-action labels."""
 import bisect
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
@@ -21,7 +21,7 @@ from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_dataset import wri
 CAMERAS = ('cam_high', 'cam_left_wrist', 'cam_right_wrist')
 DEFAULT_DATASET = Path('/share/project/robot-rfm/robot-processed-data/lerobot_v3_data/robotwin2.0_EEF20_Lerobotv3')
 DEFAULT_COT = Path('/share/project/robot-rfm/robot-processed-data/lerobot_v3_data/robotwin2.0_Lerobotv3_cot/clean/20261029_v1')
-COT_PROFILES = ('groundingpi_target_only', 'groundingpi_extended')
+COT_PROFILES = ('groundingpi_target_only', 'groundingpi_extended', 'language_action')
 
 
 COMPOSITE_COT_PROMPT = (
@@ -182,7 +182,7 @@ class CoTAnnotations:
         if image_input_mode not in ('composite', 'separate'):
             raise ValueError(f'Unsupported image_input_mode: {image_input_mode}')
         self.image_input_mode = image_input_mode
-        if profile not in COT_PROFILES or (profile == 'groundingpi_extended' and image_input_mode != 'composite'):
+        if profile not in ('groundingpi_target_only', 'groundingpi_extended') or (profile == 'groundingpi_extended' and image_input_mode != 'composite'):
             raise ValueError('Extended CoT requires composite images; unsupported CoT profile or input mode')
         self.profile = profile
         self.root = Path(root).resolve()
@@ -270,6 +270,7 @@ def source_fingerprint(root, cot_root, image_input_mode='composite', instruction
     digest = hashlib.sha256()
     if cot_profile != 'groundingpi_target_only':
         digest.update(cot_profile.encode())
+    if cot_profile == 'groundingpi_extended':
         digest.update(EXTENDED_COMPOSITE_COT_PROMPT.encode())
     if instruction_paths:
         digest.update(b'instruction_source=seen100_v1')
@@ -347,6 +348,8 @@ def _index_split(root, sources, instruction_source, rows, moments, vectors):
 
 
 def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite', instruction_source='default', cot_profile='groundingpi_target_only', include_random=False):
+    if cot_profile == 'language_action' and (cot_root is not None or image_input_mode != 'composite'):
+        raise ValueError('Online language actions require composite images and no annotation root')
     if cot_profile not in COT_PROFILES or (cot_profile == 'groundingpi_extended' and (cot_root is None or image_input_mode != 'composite')):
         raise ValueError('Extended CoT requires annotations and composite images; unsupported CoT profile or input mode')
     if instruction_source not in ('default', 'seen'):
@@ -414,6 +417,8 @@ def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite
         if include_random:
             result['source_splits'] = [root.name for root in roots]
             result['state_action_file'] = vector_path.name
+        if cot_profile == 'language_action':
+            result.update(cot_eligible_frames=result['total_samples'], cot_coordinate_frame='world_eef_language_action_v1')
         if cot_profile != 'groundingpi_target_only':
             result['cot_profile'] = cot_profile
         write_json(cache / 'dataset_statistics.json', {'robotwin_eef': dict(**stats, num_trajectories=len(rows), num_transitions=result['total_samples'])})
@@ -529,7 +534,11 @@ class RobotwinEEFLeRobotDataset(Dataset):
         result = dict(image=image_sample, state=normalize(states[frame][None], stats['state']),
                       action=normalize(actions, stats['action']), action_mask=valid, lang=ep['instruction'],
                       episode_index=ep['episode_index'], frame_index=frame)
-        if self.cot is not None:
+        if self.index.get('cot_profile') == 'language_action':
+            from .robotwin_language_action import describe_language_action
+            result.update(cot=describe_language_action(states[frame], actions[valid]),
+                          cot_coordinate_frame='world_eef_language_action_v1', cot_metadata={'answer_available': True})
+        elif self.cot is not None:
             result.update(self.cot.sample(ep['episode_index'], frame))
         if self.instruction_source == 'seen':
             texts = ep['seen_instructions']

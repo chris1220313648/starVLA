@@ -92,7 +92,10 @@ def main():
     gc.collect()
     torch.cuda.empty_cache()
     restored = baseframework.from_pretrained(checkpoint).cuda().eval()
-    actual = restored.predict_action(samples, noise=noise)['normalized_actions']
+    inference_samples = samples
+    if cfg.framework.get('cot_profile') == 'language_action':
+        inference_samples = [{key: row[key] for key in ('image', 'lang', 'state')} for row in samples]
+    actual = restored.predict_action(inference_samples, noise=noise)['normalized_actions']
     np.testing.assert_allclose(reference, actual, atol=1e-5, rtol=1e-5)
     health = [json.loads(row) for row in (run / 'health.jsonl').read_text().splitlines()]
     last = health[-1]
@@ -131,14 +134,14 @@ def main():
             labelled = next((row for i in range(len(dataset)) if (row := dataset[i]).get('cot')), None)
         if labelled is None:
             raise ValueError('CoT verification requires at least one labelled frame')
-        if cfg.framework.get('cot_profile') == 'groundingpi_extended':
-            assert serving_cfg.framework.cot_profile == 'groundingpi_extended'
+        if cfg.framework.get('cot_profile') in ('groundingpi_extended', 'language_action'):
+            assert serving_cfg.framework.cot_profile == cfg.framework.cot_profile
             assert restored.cot_prompt == cfg.framework.cot_prompt
             with torch.no_grad():
                 inputs = restored._prefix_inputs([labelled], solutions=[labelled['cot']])
             supervised = inputs.labels[0][inputs.labels[0].ne(-100)].tolist()
             decoded = restored.qwen_vl_interface.processor.tokenizer.decode(supervised, clean_up_tokenization_spaces=False)
-            assert decoded.startswith(labelled['cot']), 'Extended CoT answer was truncated or changed'
+            assert decoded.startswith(labelled['cot']), 'CoT answer was truncated or changed'
             del inputs
         restored.train()
         restored.zero_grad(set_to_none=True)

@@ -398,7 +398,10 @@ class VLATrainer(TrainerUtils):
                 step_metrics = self.eval_action_model(step_metrics)
 
             health_interval = self.config.trainer.get('health_check_interval', 0)
-            if health_interval and (self.completed_steps == 1 or self.completed_steps % health_interval == 0):
+            if health_interval and (
+                self.completed_steps in (1, self.config.trainer.max_train_steps)
+                or self.completed_steps % health_interval == 0
+            ):
                 module = self.accelerator.unwrap_model(self.model)
                 health = module.training_health_check()
                 stop = torch.tensor(int(health['stop']), device=self.accelerator.device)

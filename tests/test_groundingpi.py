@@ -8,7 +8,9 @@ import torch
 from omegaconf import OmegaConf
 from torch import nn
 
-from starVLA.model.modules.vlm.GroundingPI import GroundingPIInterface, expand_image_tokens, _vision_block_forward
+from starVLA.model.modules.vlm.GroundingPI import (
+    GroundingPIInterface, _shared_vision_positions, _vision_block_forward, expand_image_tokens,
+)
 
 
 class Tokenizer:
@@ -187,6 +189,55 @@ def test_vision_checkpoint_preserves_outputs_gradients_and_state_dict():
     for parameter, grad in zip(block.parameters(), expected_grads):
         torch.testing.assert_close(parameter.grad, grad)
     block.load_state_dict(state, strict=True)
+
+
+@pytest.mark.parametrize('device', ['cpu', pytest.param('cuda', marks=pytest.mark.skipif(
+    not torch.cuda.is_available(), reason='requires CUDA'))])
+@pytest.mark.parametrize('dtype', [torch.float32, torch.bfloat16])
+def test_shared_position_resize_preserves_per_view_gradients(device, dtype, request):
+    torch.manual_seed(491)
+    if device == 'cuda':
+        previous = torch.get_deterministic_debug_mode()
+        request.addfinalizer(lambda: torch.set_deterministic_debug_mode(previous))
+        torch.set_deterministic_debug_mode('error')
+    module = nn.Module()
+    module.interpolation_mode = 'bilinear'
+    module.num_frames = 4
+    module.weight = nn.Parameter(torch.randn(9, 8, 16, dtype=dtype, device=device))
+    grids = torch.tensor([[1, 5, 6]] * (24 * 5), device=device)
+    x = torch.randn(len(grids) * 5 * 6, 16, dtype=dtype, device=device, requires_grad=True)
+    upstream_grad = torch.randn_like(x).float()
+    def interpolate(weight, interpolation_mode, shape):
+        resized = nn.functional.interpolate(weight.permute(2, 0, 1).unsqueeze(0), size=shape, mode=interpolation_mode)
+        return resized.squeeze(0).permute(1, 2, 0).flatten(end_dim=1)
+
+    resize = Mock(wraps=interpolate)
+
+    def native(x, grids):
+        return x + torch.cat([resize(module.weight, module.interpolation_mode, (h, w))
+                              for _, h, w in grids.tolist()])
+
+    with torch.autocast(device, dtype=torch.bfloat16, enabled=device == 'cuda'):
+        expected = native(x, grids)
+        assert resize.call_count == len(grids)
+        resize.reset_mock()
+        actual = _shared_vision_positions(module, native, resize, x, grids)
+        assert resize.call_count == 1
+    assert torch.equal(actual, expected)
+    args = ((x, module.weight), upstream_grad)
+    hook = Mock(return_value=None)
+    module.weight.register_hook(hook)
+    grad_expected = torch.autograd.grad(expected, *args)
+    assert hook.call_count == 1
+    grad_actual = torch.autograd.grad(actual, *args)
+    assert hook.call_count == 2
+    for candidate, reference in zip(grad_actual, grad_expected):
+        assert torch.equal(candidate, reference)
+
+    fallback = Mock(return_value=x)
+    grids[-1, 2] = 8
+    assert _shared_vision_positions(module, fallback, resize, x, grids) is x
+    fallback.assert_called_once_with(x, grids)
 
 
 def test_explicit_backbone_dispatch(monkeypatch):
