@@ -348,9 +348,9 @@ bash examples/simBenchmarks/Robotwin/eval_files/evaluate_groundingpi_cached.sh \
 缓存入口先完成两个场景的 smoke，再依次运行 clean 和 randomized 正式评测。
 每次评测会将场景缓存复制到自己的输出目录，保留本次使用的配置、哈希和结果。
 
-### 6. 调整 GPU、并发与场景
+### 6. 固定并发与自动调优
 
-`--gpus` 指定 GPU 编号，每张卡启动一个模型副本；`--concurrency` 指定仿真 worker 总数，
+默认使用固定并发：`--gpus` 指定 GPU 编号，每张卡启动一个模型副本；`--concurrency` 指定仿真 worker 总数，
 省略时等于 GPU 数。首次生成缓存的入口使用每卡一个 worker 和一个模型副本。
 两个入口的 smoke 都使用 GPU 列表中的第一张卡。
 
@@ -370,6 +370,34 @@ bash examples/simBenchmarks/Robotwin/eval_files/evaluate_groundingpi_cached.sh \
   --cache-source "$CACHE_SOURCE" \
   --gpus 0 --concurrency 1 \
   --suites demo_clean
+```
+
+缓存评测入口也支持 `--autotune`。RoboScope 在指定 GPU 上分别为 clean 和 randomized
+运行调优回合，选择仿真 worker 数 `K` 和模型副本数 `g`，然后自动开始正式评测：
+
+```bash
+export EVAL_OUTPUT="$WORKSPACE/experiments/robotwin-autotune"
+bash examples/simBenchmarks/Robotwin/eval_files/evaluate_groundingpi_cached.sh \
+  --checkpoint "$CHECKPOINT" \
+  --output "$EVAL_OUTPUT" \
+  --cache-source "$CACHE_SOURCE" \
+  --gpus "$GPUS" --autotune \
+  --suites demo_clean demo_randomized
+```
+
+`--autotune` 与 `--concurrency` 互斥；省略两者时仍使用固定并发。
+调优策略沿用缓存 manifest 的 `defaults.autotune_strategy`，未设置时使用 RoboScope 默认的 `diagonal`。
+调优在 smoke 通过后进行，探测回合独立保存，正式计分仍为每场景 50×20 回合。
+多个 worker 共享模型副本时，本仓库的
+[策略适配器](examples/simBenchmarks/Robotwin/eval_files/roboscope_policy.py)
+为每个回合保留独立的历史图像和待执行动作。
+
+调优过程记录在 `<suite>/autotune/selection.json`，最终 `k`、`g` 写入
+`<suite>/result.json` 的 `autotune` 字段，并同步到
+`summary.json` 的 `suites.<suite>.autotune`。例如查看 clean 的搜索进度：
+
+```bash
+"$SDK_PYTHON" -m json.tool "$EVAL_OUTPUT/demo_clean/autotune/selection.json"
 ```
 
 ### 7. 查看进度和结果

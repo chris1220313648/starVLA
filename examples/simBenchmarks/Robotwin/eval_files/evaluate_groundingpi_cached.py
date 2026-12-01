@@ -41,7 +41,10 @@ def main():
     parser.add_argument('--checkpoint', type=Path)
     parser.add_argument('--output', type=Path)
     parser.add_argument('--gpus', default='0,1,2,3,4,5,6,7')
-    parser.add_argument('--concurrency', type=int, help='Evaluation workers; defaults to GPU count')
+    scheduling = parser.add_mutually_exclusive_group()
+    scheduling.add_argument('--concurrency', type=int, help='Fixed evaluation workers; defaults to GPU count')
+    scheduling.add_argument('--autotune', action='store_true',
+                            help='Let RoboScope tune workers and model replicas separately for each suite')
     parser.add_argument('--cache-source', type=Path, default=CACHE_SOURCE)
     parser.add_argument('--check-cache', action='store_true')
     parser.add_argument('--suites', nargs='+', choices=SUITES, default=list(SUITES))
@@ -55,8 +58,9 @@ def main():
     gpus = args.gpus.split(',')
     if not gpus or not all(g.isdigit() for g in gpus) or len(set(gpus)) != len(gpus):
         parser.error('GPU IDs must be unique integers')
-    concurrency = len(gpus) if args.concurrency is None else args.concurrency
-    if concurrency <= 0:
+    concurrency = None if args.autotune else (len(gpus) if args.concurrency is None else args.concurrency)
+    replicas = None if args.autotune else len(gpus)
+    if concurrency is not None and concurrency <= 0:
         parser.error('concurrency must be positive')
     robotwin = WORKSPACE / 'simulation/RoboTwin'
 
@@ -75,8 +79,8 @@ def main():
     args.output = args.output.resolve()
     args.checkpoint = args.checkpoint.resolve()
     args.output.mkdir(parents=True, exist_ok=False)
-    summary = {'state': 'validating_cache', 'suites': {},
-               'concurrency': concurrency, 'replicas': len(gpus)}
+    summary = {'state': 'validating_cache', 'suites': {}, 'autotune': args.autotune,
+               'concurrency': concurrency, 'replicas': replicas}
     marker = str(args.output / 'parity-{pid}.json')
     parent_status = args.output.parent/'status.json'
 
@@ -104,14 +108,14 @@ def main():
         manifest['defaults'].update(episodes=20, episode_shard_size=10, save_videos=False)
         write_json(args.output/'manifest.json', manifest)
         write_json(args.output/'policy.json', {'schema_version': 2, 'command': [
-            str(WORKSPACE/'envs/starvla/bin/python'), str(KIT/'examples/groundingpi/policy.py')],
+            str(WORKSPACE/'envs/starvla/bin/python'), str(Path(__file__).with_name('roboscope_policy.py'))],
             'cwd': str(ROOT)})
         write_json(args.output/'provenance.json', {
             'purpose': 'local environment evaluation; not official benchmark scores',
             'checkpoint': str(args.checkpoint), 'checkpoint_sha256': digest(args.checkpoint),
             'seed_cache_source': str(args.cache_source/'seed-cache'),
-            'episodes_per_task': 20, 'gpus': gpus, 'autotune': False,
-            'concurrency': concurrency, 'replicas': len(gpus),
+            'episodes_per_task': 20, 'gpus': gpus, 'autotune': args.autotune,
+            'concurrency': concurrency, 'replicas': replicas,
             'revisions': {name: revision(path) for name, path in {
                 'kit': KIT, 'starvla': ROOT, 'robotwin': robotwin}.items()},
             'kit_diff': subprocess.check_output(['git', '-C', str(KIT), 'diff'], text=True),
@@ -134,8 +138,9 @@ def main():
                            '--benchmark-manifest', str(args.output/'manifest.json'),
                            '--policy-config', str(args.output/'policy.json'),
                            '--output-dir', str(args.output/name)]
-                command += ['--quick-test'] if smoke else [
-                    '--episodes', '20', '--concurrency', str(concurrency), '--replicas', str(len(gpus))]
+                command += ['--quick-test'] if smoke else ['--episodes', '20']
+                if not smoke and not args.autotune:
+                    command += ['--concurrency', str(concurrency), '--replicas', str(replicas)]
                 parity_before = set(args.output.glob('parity-*.json'))
                 try:
                     run(command, args.output/f'{name}.log',
@@ -154,7 +159,8 @@ def main():
                     tasks = result['official_result']['tasks']
                     if len(tasks) != 50 or any(t['episodes'] != 20 for t in tasks):
                         raise RuntimeError(f'Incomplete task coverage: {name}')
-                    summary['suites'][suite] = {'result': counts, 'tasks': tasks}
+                    summary['suites'][suite] = {'result': counts, 'tasks': tasks,
+                                               'autotune': result['autotune']}
                     write_json(args.output/'summary.json', summary)
         summary['state'] = 'complete'
         save_status('complete')
