@@ -39,9 +39,11 @@ def main():
     parser.add_argument('--save-interval', type=int, default=1000)
     parser.add_argument('--batch-size', type=int, default=16)
     parser.add_argument('--config-yaml', type=Path)
+    parser.add_argument('--model', type=Path, help='Override the pretrained GroundingPI directory')
     parser.add_argument('--tune-batch', action='store_true', help='Benchmark all fitting microbatches at fixed effective batch')
     parser.add_argument('--strict-batch', action='store_true', help='Stop on OOM instead of reducing the microbatch')
     parser.add_argument('--knowledge-insulation', action='store_true')
+    parser.add_argument('--detach-action-prefix', action='store_true', help='Isolate FM gradients; train the VLM with CoT')
     parser.add_argument('--color-jitter', type=float, default=None)
     parser.add_argument('--filter-static-segments', action='store_true')
     parser.add_argument('--eef', action='store_true', help='EEF20, continuous expert state, 32 actions, 384x320 composed image')
@@ -62,6 +64,8 @@ def main():
     parser.add_argument('--train-port', type=int, default=29615)
     parser.add_argument('--workers', type=int, default=2)
     args = parser.parse_args()
+    if args.model is not None:
+        args.model = args.model.resolve()
     if args.dataset_kind == 'robodojo' and (not args.eef or args.dataset_root is None or
             args.with_cot or args.include_random or args.instruction_source != 'default' or
             args.image_input_mode != 'composite' or not args.train_only):
@@ -97,6 +101,8 @@ def main():
         parser.error('Color jitter and static resampling require --eef')
     if args.eef and args.knowledge_insulation:
         parser.error('Continuous expert state does not support knowledge insulation')
+    if args.detach_action_prefix and not (args.eef and args.with_cot):
+        parser.error('--detach-action-prefix requires --eef and --with-cot')
     gpus = args.gpus.split(',')
     if len(gpus) != len(set(gpus)) or not all(g.isdigit() for g in gpus):
         parser.error('GPU IDs must be unique integers')
@@ -122,6 +128,7 @@ def main():
                  batch_size=args.batch_size, image_size=image_size, image_input_mode=args.image_input_mode,
                  with_cot=args.with_cot, eef=args.eef, knowledge_insulation=args.knowledge_insulation, attempts=[])
     state['cot_profile'] = args.cot_profile
+    state['detach_action_prefix'] = args.detach_action_prefix
     env = dict(os.environ, CUDA_VISIBLE_DEVICES=args.gpus,
                NO_ALBUMENTATIONS_UPDATE='1', OMP_NUM_THREADS='4', PYTHONUNBUFFERED='1',
                # Preserve FP32 expert parameters at serving; predict_action autocasts.
@@ -167,6 +174,10 @@ def main():
 
     def training_command(dest, batch, smoke=False):
         extra = []
+        if args.model is not None:
+            extra += ['--model', str(args.model)]
+        if args.detach_action_prefix:
+            extra.append('--detach-action-prefix')
         if args.dataset_kind != 'robotwin':
             extra += ['--dataset-kind', args.dataset_kind]
         if args.config_yaml:

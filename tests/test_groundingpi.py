@@ -77,7 +77,8 @@ def test_labels_cover_only_assistant_and_eos(interface):
 
 
 @pytest.mark.parametrize('cot_mode', ['history_canvas_v1', 'legacy'])
-def test_worker_history_matches_raw_inputs(interface, cot_mode):
+@pytest.mark.parametrize('image_size, layout', [((320, 384), None), ((448, 224), 'libero_primary_wrist_side_by_side')])
+def test_worker_history_matches_raw_inputs(interface, cot_mode, image_size, layout):
     from PIL import Image
     from starVLA.model.framework.VLM4A.GroundingPIPI05 import GroundingPIPI05
     from starVLA.model.modules.vlm.GroundingPI import collate_history_images
@@ -88,10 +89,11 @@ def test_worker_history_matches_raw_inputs(interface, cot_mode):
         'image_grid_thw': torch.tensor([[1, 2, 2]] * len(images)),
     }
     model = SimpleNamespace(qwen_vl_interface=interface, cot_training_mode=cot_mode, history_frames=4,
+                            image_layout=layout,
                             _prefix_prompts=lambda examples: [e['lang'] for e in examples])
-    views = [Image.new('RGB', (320, 384), (i, 0, 0)) for i in range(5)]
+    views = [Image.new('RGB', image_size, (i, 0, 0)) for i in range(5)]
     batch = [dict(image=views, lang='move'), dict(image=views[::-1], lang='longer instruction')]
-    packed = collate_history_images(batch, image_processor=processor)
+    packed = collate_history_images(batch, image_processor=processor, image_size=image_size)
     for solutions in (None, [None, 'bbox']):
         raw, prepared = (GroundingPIPI05._prefix_inputs(model, rows, solutions) for rows in (batch, packed))
         assert raw.keys() == prepared.keys()

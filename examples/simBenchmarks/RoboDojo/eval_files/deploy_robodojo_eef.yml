@@ -1,0 +1,26 @@
+# XPolicyLab model-server configuration for the RoboDojo EEF20 adapter.
+# The host/port pair below is the XPolicyLab WebSocket server on the 4090
+# client.  starvla_server_host/starvla_server_port point to the H100 StarVLA
+# policy server started by run_robodojo_policy_server.sh.
+policy_name: starVLA_eef
+protocol: ws
+bench_name: RoboDojo
+task_name: null
+env_cfg_type: arx_x5
+action_type: ee
+seed: 0
+eval_batch: true
+
+# XPolicyLab model server, reachable from RoboDojo on the same 4090 machine.
+host: 0.0.0.0
+port: 6000
+
+# Remote StarVLA GroundingPIPI05 policy server on the H100 machine.
+starvla_server_host: REPLACE_WITH_H100_REACHABLE_IP
+starvla_server_port: 29655
+unnorm_key: robodojo_eef
+execute_horizon: 16
+history_frames: 4
+history_stride: 40
+use_ddim: true
+num_ddim_steps: 10

@@ -99,6 +99,9 @@ class GroundingPIPI05(baseframework):
         self.cot_loss_weight = float(self.config.framework.get('cot_loss_weight', 0.0))
         if not np.isfinite(self.cot_loss_weight) or self.cot_loss_weight < 0:
             raise ValueError('cot_loss_weight must be finite and nonnegative')
+        self.detach_action_prefix = bool(self.config.framework.get('detach_action_prefix', False))
+        if self.detach_action_prefix and not self.cot_loss_weight:
+            raise ValueError('detach_action_prefix requires CoT supervision for the backbone')
         if self.cot_loss_weight and self.knowledge_insulation:
             raise ValueError('CoT supervision and knowledge insulation cannot be combined')
         self.cot_training_mode = str(self.config.framework.get('cot_training_mode', 'legacy'))
@@ -220,8 +223,9 @@ class GroundingPIPI05(baseframework):
         images = to_pil_preserve([e['image'] for e in examples])
         if self.history_frames or self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1'):
             count = 5 if self.history_frames or self.cot_training_mode == 'history_canvas_v1' else 1
-            if any(len(views) != count or any(im.size != (320, 384) for im in views) for views in images):
-                raise ValueError(f'Canvas input requires {count} 320x384 composites per sample')
+            size = (448, 224) if getattr(self, 'image_layout', None) == 'libero_primary_wrist_side_by_side' else (320, 384)
+            if any(len(views) != count or any(im.size != size for im in views) for views in images):
+                raise ValueError(f'Canvas input requires {count} {size[0]}x{size[1]} composites per sample')
         elif self.cot_training_mode == 'separate_head_v1':
             if any(len(views) != 3 or any(image.size != (320, 240) for image in views) for views in images):
                 raise ValueError('Separate-view CoT requires three 320x240 images per sample')
@@ -294,6 +298,9 @@ class GroundingPIPI05(baseframework):
     def _action_layer(self, index, suffix, cond, positions, prefix_k, prefix_v, mask):
         layer = self.action_model.layers[index]
         q, k, v, gate = self._qkv(layer, suffix, cond, positions, prefix=False)
+        if self.detach_action_prefix:
+            # Isolate FM gradients while CoT still trains the shared VLM prefix.
+            prefix_k, prefix_v = prefix_k.detach(), prefix_v.detach()
         k, v = torch.cat((prefix_k.to(k.dtype), k), dim=2), torch.cat((prefix_v.to(v.dtype), v), dim=2)
         valid = mask
         if not isinstance(mask, _FlashPacking):
