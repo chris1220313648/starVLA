@@ -116,7 +116,7 @@ def main():
                 'kit': KIT, 'starvla': ROOT, 'robotwin': robotwin}.items()},
             'kit_diff': subprocess.check_output(['git', '-C', str(KIT), 'diff'], text=True),
             'started': datetime.now(timezone.utc).isoformat()})
-        env = dict(os.environ, CUDA_VISIBLE_DEVICES=args.gpus, STARVLA_ROOT=str(ROOT),
+        env = dict(os.environ, DISPLAY='', CUDA_VISIBLE_DEVICES=args.gpus, STARVLA_ROOT=str(ROOT),
                    PYTHONPATH=os.pathsep.join([str(KIT/'packages/roboscope-kit/src'), str(ROOT)]),
                    HF_HOME='/share/project/robot-rfm/cache/huggingface', HF_HUB_OFFLINE='1',
                    TRANSFORMERS_OFFLINE='1', HF_DATASETS_OFFLINE='1', OMP_NUM_THREADS='1',
