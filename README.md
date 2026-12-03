@@ -6,6 +6,42 @@ This repository uses StarVLA's trainer, data interfaces, normalization, and chec
 
 The main example pairs **GroundingPI × π0.5 with RoboTwin**. It uses LeRobot v3 data, EEF20 states and actions, a five-frame image history, and optional chain-of-thought (CoT) supervision. Evaluation covers both the clean and randomized suites.
 
+## GroundingPI repository layout
+
+```text
+starVLA/
+├── starVLA/model/
+│   ├── modules/vlm/GroundingPI.py             # Vision-language backbone interface
+│   └── framework/VLM4A/
+│       └── GroundingPIPI05.py                 # π0.5 action expert, training, and inference
+│
+├── examples/
+│   ├── modelExtensions/GroundingPI/
+│   │   ├── README.md                          # Installation and model integration guide
+│   │   ├── setup.sh                           # Create the model environment
+│   │   ├── download_weights.py                # Download GroundingPI and the FAST tokenizer
+│   │   └── run_smoke.sh                       # Run the model smoke test
+│   │
+│   └── simBenchmarks/
+│       ├── Robotwin/
+│       │   ├── robotwin_eef.py                # End-effector conversions and frame indexing
+│       │   ├── train_files/
+│       │   │   ├── robotwin_eef_lerobot_dataset.py
+│       │   │   ├── groundingpipi05_eef_history5_stride40_causal.yaml
+│       │   │   └── run_groundingpi_pi05_pipeline.py
+│       │   └── eval_files/
+│       │       ├── roboscope_policy.py        # Adapt the policy for RoboScope
+│       │       └── evaluate_groundingpi_cached.sh
+│       ├── LIBERO/                            # GroundingPI training and evaluation
+│       └── RoboDojo/                          # GroundingPI training configuration and launcher
+│
+├── playground/Pretrained_models/GroundingPI/  # Local pretrained model package
+└── tests/
+    ├── test_groundingpi.py
+    ├── test_groundingpi_pi05.py
+    └── test_groundingpi_robotwin.py
+```
+
 ## Model architecture and supported frameworks
 
 GroundingPI processes images and text with its native processor, tokenizer, and chat template.
