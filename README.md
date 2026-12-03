@@ -1,51 +1,46 @@
 # GroundingPI for StarVLA
 
-以 **GroundingPI 作为视觉语言骨干（backbone）**，在 StarVLA 中训练和部署机器人动作策略。
-GroundingPI 编码相机图像与任务指令，动作模块结合这些特征和机器人状态，预测可执行的动作序列。
-本仓库复用 StarVLA 的训练器、数据接口、归一化和 checkpoint 管理，并通过
-[RoboScope-Kit](https://github.com/chris1220313648/RoboScope-Kit) 接入并行仿真评测。
+StarVLA uses **GroundingPI as its vision-language backbone** to train and deploy robot action policies.
+GroundingPI encodes camera images and task instructions. The action module combines these features with the robot state to predict a sequence of actions the robot can execute.
+This repository uses StarVLA's trainer, data interfaces, normalization, and checkpoint management. [RoboScope-Kit](https://github.com/chris1220313648/RoboScope-Kit) runs evaluations in parallel simulation environments.
 
-当前主要使用示例是 **GroundingPI × π0.5 + RoboTwin**：LeRobot v3 数据、EEF20 状态与动作、
-五帧历史图像、可选 CoT 辅助监督，以及 clean / randomized 双场景评测。
+The main example pairs **GroundingPI × π0.5 with RoboTwin**. It uses LeRobot v3 data, EEF20 states and actions, a five-frame image history, and optional chain-of-thought (CoT) supervision. Evaluation covers both the clean and randomized suites.
 
-## 模型结构与支持的框架
+## Model architecture and supported frameworks
 
-GroundingPI 通过原生 processor、tokenizer 和 chat template 处理视觉语言输入；
-[`GroundingPIInterface`](starVLA/model/modules/vlm/GroundingPI.py) 将它接入 StarVLA 的模型接口。
-模型从完整的本地权重包加载，训练与推理使用相同的输入编码约定。
+GroundingPI processes images and text with its native processor, tokenizer, and chat template.
+[`GroundingPIInterface`](starVLA/model/modules/vlm/GroundingPI.py) connects it to StarVLA. Training and inference load the full model package from disk and use the same input encoding.
 
-| `framework.name` | 动作预测方式 | 实现 |
+| `framework.name` | Action prediction | Implementation |
 | --- | --- | --- |
-| `GroundingPIPI05` | π0.5 风格 flow matching；动作专家逐层读取骨干前缀 K/V | [PI05](starVLA/model/framework/VLM4A/GroundingPIPI05.py) |
-| `GroundingPIPI` | 复用 QwenPI 的逐层 flow-matching 动作模块 | [PI](starVLA/model/framework/VLM4A/GroundingPIPI.py) |
-| `GroundingPIPIV3` | 复用 QwenPI_v3 的逐层特征投影与 cross-DiT 动作模块 | [PI v3](starVLA/model/framework/VLM4A/GroundingPIPIV3.py) |
-| `GroundingPIOFT` | 并行连续动作回归 | [OFT](starVLA/model/framework/VLM4A/GroundingPIOFT.py) |
-| `GroundingPIFast` | 自回归生成 FAST 动作 token | [FAST](starVLA/model/framework/VLM4A/GroundingPIFast.py) |
+| `GroundingPIPI05` | π0.5-style flow matching. Each action expert layer reads the corresponding backbone layer's prefix keys and values (K/V). | [PI05](starVLA/model/framework/VLM4A/GroundingPIPI05.py) |
+| `GroundingPIPI` | Uses QwenPI's layer-wise flow-matching action module. | [PI](starVLA/model/framework/VLM4A/GroundingPIPI.py) |
+| `GroundingPIPIV3` | Uses QwenPI_v3's layer-wise feature projections and cross-DiT action module. | [PI v3](starVLA/model/framework/VLM4A/GroundingPIPIV3.py) |
+| `GroundingPIOFT` | Regresses continuous actions in parallel. | [OFT](starVLA/model/framework/VLM4A/GroundingPIOFT.py) |
+| `GroundingPIFast` | Generates FAST action tokens autoregressively. | [FAST](starVLA/model/framework/VLM4A/GroundingPIFast.py) |
 
-下面的训练、数据和评测命令面向 `GroundingPIPI05`。其他框架的配置与 smoke 入口见
-[GroundingPI 模型接入说明](examples/modelExtensions/GroundingPI/README.md)。
+The data, training, and evaluation commands below use `GroundingPIPI05`. For configurations and smoke tests for the other frameworks, see the [GroundingPI integration guide](examples/modelExtensions/GroundingPI/README.md).
 
 ### GroundingPI × π0.5
 
-图像与指令进入 GroundingPI 前缀，归一化状态与带噪动作进入动作专家。
-动作专家通过 flow matching 学习动作序列，推理时复用前缀 K/V，迭代去噪得到动作块。
-参考配置使用 `continuous_expert_token`，将机器人状态编码为动作流中的连续 token。
+GroundingPI encodes the images and instruction as a prefix. The action expert takes the normalized robot state and noisy actions as input and learns to predict action sequences through flow matching.
+At inference time, it reuses the prefix K/V at each denoising step to produce an action chunk.
+The reference configuration uses `continuous_expert_token` to encode the robot state as a continuous token in the action stream.
 
-参考脚本采用 `vlm_attention_mode: causal`：视觉语言序列保持因果注意力，动作流内部双向可见，
-并读取公共图像／指令前缀；骨干前缀不能读取动作。启用 CoT 时，动作流不能读取真实答案 token。
-此模式配合 FlashAttention2；旧 checkpoint 中的 `prefix_bidirectional` 模式仍按保存配置加载。
+The reference script sets `vlm_attention_mode: causal`. Vision-language tokens use causal attention. Action tokens attend to one another bidirectionally and can read the shared image and instruction prefix.
+The attention mask prevents prefix tokens from reading actions. With CoT enabled, it also prevents action tokens from reading ground-truth answer tokens.
+This mode uses FlashAttention2. Older checkpoints configured with `prefix_bidirectional` retain their saved attention mode.
 
-CoT 提供目标框等辅助文本监督，总损失为 `action_loss + cot_loss_weight * cot_loss`。
-推理直接使用图像、指令和机器人状态预测动作。
+CoT supplies auxiliary text targets such as bounding boxes. The total loss is `action_loss + cot_loss_weight * cot_loss`.
+At inference time, the policy predicts actions directly from the images, instruction, and robot state.
 
-## 环境与预训练权重
+## Environment and pretrained weights
 
-从仓库根目录执行命令。模型环境使用 Python 3.12、PyTorch 2.7.1 和 GroundingPI 配套的
-Transformers fork 和 FlashAttention2，统一通过 GroundingPI 专用安装脚本安装。
-新机器的完整环境准备步骤见下方“RoboScope 推理与评测”。
+Run the commands from the repository root. The GroundingPI setup script installs the model environment with Python 3.12, PyTorch 2.7.1, GroundingPI's Transformers fork, and FlashAttention2.
+For the full setup on a new machine, see “RoboScope inference and evaluation” below.
 
-本机已有模型环境时可直接使用 `../../envs/starvla/bin/python`。新建环境时，先准备包含
-`third_party/manifest.json` 及依赖归档的 GroundingPI 源码目录，并安装 `uv`：
+If the model environment already exists locally, use `../../envs/starvla/bin/python`.
+To create one, install `uv` and prepare a GroundingPI source directory containing `third_party/manifest.json` and the dependency archives. Then run the setup script.
 
 ```bash
 ENV_DIR=/path/to/new/starvla-env \
@@ -53,70 +48,69 @@ GROUNDINGPI_SOURCE=/path/to/GroundingPI-source \
 bash examples/modelExtensions/GroundingPI/setup.sh
 ```
 
-安装脚本在新目录中创建环境，校验 Transformers 归档的 SHA256，并记录环境依赖。
-完整模型包应包含权重、配置、processor/tokenizer 和模型自定义代码。已有模型时，将
-`framework.qwenvl.base_vlm` 指向该目录；默认位置为 `playground/Pretrained_models/GroundingPI`。
+The script creates the environment in a new directory, verifies the SHA-256 checksum of the Transformers archive, and records the environment's dependencies.
+The full model package must include weights, configuration, the processor and tokenizer, and custom model code.
+If you already have the package, point `framework.qwenvl.base_vlm` to its directory. The default is `playground/Pretrained_models/GroundingPI`.
 
-需要下载时可使用现有入口：
+To download the weights, run the following command.
 
 ```bash
 /path/to/starvla-env/bin/python examples/modelExtensions/GroundingPI/download_weights.py
 ```
 
-该脚本下载 GroundingPI 和 FAST tokenizer 到 `playground/Pretrained_models/`，并记录解析到的模型 revision；
-再次运行会沿用已记录的 revision。团队长期复用的公开权重按存储约定整理到 `/share/project/robot-model`。
-详细依赖、下载和模型验证说明见 [GroundingPI 环境文档](examples/modelExtensions/GroundingPI/README.md)。
+The script downloads GroundingPI and the FAST tokenizer to `playground/Pretrained_models/`. It records the resolved model revision and reuses it on subsequent runs.
+The team stores public weights for long-term reuse under `/share/project/robot-model`.
+For dependency details, download instructions, and model verification, see the [GroundingPI environment guide](examples/modelExtensions/GroundingPI/README.md).
 
-RoboScope SDK、模型服务和 RoboTwin 仿真使用独立 Python 环境。本机启动入口默认使用工作区
-`envs/roboscope-kit`、`envs/starvla`、`envs/robotwin`，以及 `simulation/RoboTwin` 中的仿真资源。
-下方评测教程说明这些目录的建立方式和缓存迁移方法。
+The RoboScope SDK, model server, and RoboTwin simulator each use a separate Python environment.
+By default, the local launchers look for them under `envs/roboscope-kit`, `envs/starvla`, and `envs/robotwin` in the workspace, with simulation assets in `simulation/RoboTwin`.
+The evaluation guide below covers directory setup and how to move a cache between machines.
 
-## RoboTwin 数据与输入约定
+## RoboTwin data and input conventions
 
-参考流程直接读取 LeRobot v3 的 episode 元数据、Parquet 和 RGB 视频，并按任务、episode 和 frame 对齐。
-状态和动作采用 **EEF20**；源数据保持只读，索引、统计量和预处理缓存写入独立的可写目录。
+The reference pipeline reads LeRobot v3 episode metadata, Parquet files, and RGB videos directly and aligns them by task, episode, and frame.
+States and actions use **EEF20**. The pipeline reads the source data and writes indices, statistics, and preprocessing caches to a separate writable directory.
 
-| 项目 | 参考配置 |
+| Input or setting | Reference configuration |
 | --- | --- |
-| 数据 | `robotwin2.0_EEF20_RGB_Lerobotv3` 的 clean 划分 |
-| 图像 | 头部视角在上、左右腕部视角在下，拼图宽 320、高 384 |
-| 历史 | `history_frames: 4`、`history_stride: 40`，共 5 张拼图，包含首帧和当前帧 |
-| 历史不足时 | `history_padding: current_at_end`，可用窗口帧按时间顺序排列，末尾用当前帧补齐 |
-| 状态／动作 | 20 维，绝对末端动作；新 LeRobot checkpoint 保存 `wxyz` 四元数约定 |
-| 动作预测 | `action_horizon: 32`；参考推理去噪步数为 10 |
-| CoT | 按原始任务、episode 和 frame 对齐；缺失答案的样本只计算动作损失 |
-| 训练增强 | 参考脚本使用颜色增强 0.2，并过滤静态片段；评测不使用随机训练增强 |
+| Dataset | Clean split of `robotwin2.0_EEF20_RGB_Lerobotv3` |
+| Images | Each composite image is 320 pixels wide and 384 pixels high, with the head camera view above the left and right wrist views. |
+| History | `history_frames: 4` and `history_stride: 40` yield five composite images, including the first and current frames. |
+| Short histories | `history_padding: current_at_end` orders the available frames chronologically, then repeats the current frame to fill the remaining slots. |
+| States and actions | Both have 20 dimensions. Actions specify absolute end-effector targets. New LeRobot checkpoints record the `wxyz` quaternion convention. |
+| Action prediction | `action_horizon: 32` with 10 denoising steps in the reference inference configuration. |
+| CoT | Answers are matched by the original task, episode, and frame. Samples without an answer contribute only to the action loss. |
+| Training augmentation | The reference script sets color augmentation to 0.2 and filters out static segments. Evaluation disables random training augmentation. |
 
-历史窗口使用环境步索引；RoboScope 每 8 步观察一次，模型每 32 步预测一次动作，再依次执行四个 8 步动作块。
-策略封装使用训练统计量完成状态归一化和动作反归一化，再将预测转换为仿真末端动作。
-回合切换时清空图像历史和未执行动作。推理始终读取 checkpoint 的历史填充及动作配置。
+The history window is indexed by environment step. RoboScope collects an observation every 8 steps. Every 32 steps, the model predicts a sequence that the policy executes as four consecutive 8-step chunks.
+The policy wrapper uses training statistics to normalize states and denormalize actions, then converts the predictions into end-effector commands for the simulator.
+It clears the image history and pending actions between episodes. Inference uses the history padding and action settings saved in the checkpoint.
 
-数据默认根目录为 `/share/project/robot-rfm/robot-processed-data/lerobot_v3_data/robotwin2.0_EEF20_RGB_Lerobotv3`。
-CoT 默认目录为 `/share/project/robot-rfm/robot-processed-data/lerobot_v3_data/robotwin2.0_Lerobotv3_cot/clean/20261029_v1`，
-可用 `--cot-root` 覆盖；对齐逻辑见 [LeRobot 数据适配](examples/simBenchmarks/Robotwin/train_files/robotwin_eef_lerobot_dataset.py)。
-`--dataset-root` 指定源数据，`--data-root` 指定可写缓存；更换源数据或 CoT 版本时使用新的缓存目录。
+The default dataset root is `/share/project/robot-rfm/robot-processed-data/lerobot_v3_data/robotwin2.0_EEF20_RGB_Lerobotv3`.
+The default CoT directory is `/share/project/robot-rfm/robot-processed-data/lerobot_v3_data/robotwin2.0_Lerobotv3_cot/clean/20261029_v1`. Override it with `--cot-root`.
+Use `--dataset-root` for the source data and `--data-root` for the writable cache. Choose a new cache directory when switching datasets or CoT versions.
+For the alignment logic, see the [LeRobot dataset adapter](examples/simBenchmarks/Robotwin/train_files/robotwin_eef_lerobot_dataset.py).
 
-## 训练：GroundingPI × π0.5 history5
+## Training GroundingPI × π0.5 with history5
 
-参考脚本示例：
-[`run_groundingpi_pi05_eef_lerobot_rgb_cot01_seen100_aug_causal_history5_stride40.sh`](examples/simBenchmarks/Robotwin/train_files/run_groundingpi_pi05_eef_lerobot_rgb_cot01_seen100_aug_causal_history5_stride40.sh)。
+Use the reference training script [`run_groundingpi_pi05_eef_lerobot_rgb_cot01_seen100_aug_causal_history5_stride40.sh`](examples/simBenchmarks/Robotwin/train_files/run_groundingpi_pi05_eef_lerobot_rgb_cot01_seen100_aug_causal_history5_stride40.sh).
 
-该脚本使用 [history5 causal YAML](examples/simBenchmarks/Robotwin/train_files/groundingpipi05_eef_history5_stride40_causal.yaml)，
-再由 LeRobot 训练入口覆盖数据加载器、CoT 和运行参数。运行目录中的 `launch.yaml`、
-`config.full.yaml` 和启动命令记录最终配置。
+The script starts from the [history5 causal YAML configuration](examples/simBenchmarks/Robotwin/train_files/groundingpipi05_eef_history5_stride40_causal.yaml). The LeRobot training entry point then overrides the data loader, CoT settings, and run parameters.
+The run directory records the resulting configuration in `launch.yaml`, `config.full.yaml`, and the launch command.
 
-| 参数 | 参考脚本默认值 |
+| Setting | Reference script default |
 | --- | --- |
-| GPU / 每卡 batch | 8 卡 / 24；梯度累积为 1 时全局 batch 为 192 |
-| 正式训练 | 50,000 步，每 5,000 步保存 checkpoint |
-| Smoke | 30 步 |
-| CoT / 指令 | CoT 权重 0.1，使用 seen 指令 |
-| 注意力 | causal + FlashAttention2 |
-| 显存策略 | 开启语言和视觉梯度检查点；严格 batch，OOM 时停止 |
-| 后续评测 | 自动运行 RoboScope clean 和 randomized，各 50×20 回合 |
+| GPUs and batch size | 8 GPUs with 24 samples per GPU, for a global batch size of 192 with one gradient accumulation step |
+| Full training run | 50,000 steps, with a checkpoint every 5,000 steps |
+| Smoke test | 30 steps |
+| CoT and instructions | CoT loss weight of 0.1, using the seen instruction split |
+| Attention | Causal attention with FlashAttention2 |
+| GPU memory | Gradient checkpointing for the language and vision components. The batch size is fixed, and training stops on an out-of-memory error. |
+| Evaluation after training | Automatically runs the RoboScope clean and randomized suites, each with 50 tasks and 20 episodes per task |
 
-完整流程为：场景缓存校验 → 数据验证 → smoke 训练及验证 → 正式训练 → 最终 checkpoint 验证 → RoboScope 评测。
-将路径替换为本机位置，并为本次训练设置新的输出目录：
+The pipeline checks the scene cache and validates the data, then runs and verifies a short training smoke test.
+It runs full training, verifies the final checkpoint, and starts RoboScope evaluation.
+Set the paths for your machine and choose a new output directory for this run.
 
 ```bash
 STARVLA_PYTHON=/path/to/starvla-env/bin/python \
@@ -127,31 +121,29 @@ GPUS=0,1,2,3,4,5,6,7 BATCH_SIZE=24 \
 bash examples/simBenchmarks/Robotwin/train_files/run_groundingpi_pi05_eef_lerobot_rgb_cot01_seen100_aug_causal_history5_stride40.sh
 ```
 
-用 `GPUS`、`BATCH_SIZE`、`OUTPUT_PATH` 设置资源与输出，用追加参数覆盖训练流水线参数，
-例如 `--steps 10000`、`--dataset-root /path/to/dataset`、`--data-root /path/to/new_cache`、`--cot-root /path/to/cot`。
-输出路径统一使用 `OUTPUT_PATH`，以保证后续自动评测找到同一运行目录。
-外层参考脚本会自动评测；仅需训练时应直接使用
-[`run_groundingpi_pi05_pipeline.py`](examples/simBenchmarks/Robotwin/train_files/run_groundingpi_pi05_pipeline.py) 并设置 `--train-only`。
+Set `GPUS`, `BATCH_SIZE`, and `OUTPUT_PATH` to select the resources and output directory.
+Append pipeline arguments to override defaults, for example `--steps 10000`, `--dataset-root /path/to/dataset`, `--data-root /path/to/new_cache`, or `--cot-root /path/to/cot`.
+Use `OUTPUT_PATH` consistently so automatic evaluation finds the training run.
+The reference shell script starts evaluation automatically. For training alone, pass `--train-only` directly to [`run_groundingpi_pi05_pipeline.py`](examples/simBenchmarks/Robotwin/train_files/run_groundingpi_pi05_pipeline.py).
 
-运行目录保留配置、日志、代码与环境记录及 `status.json`。默认 batch 对应的最终模型位于
-`train_b24/final_model/pytorch_model.pt`；实际子目录以 `status.json` 的 `run_dir` 为准。
-模型恢复与推理使用同一运行目录中的 `config.yaml`、`dataset_statistics.json` 和权重。
+The run directory stores configurations, logs, code and environment records, and `status.json`.
+With the default batch size, the final weights are in `train_b24/final_model/pytorch_model.pt`. For the actual subdirectory, check `run_dir` in `status.json`.
+Checkpoint loading and inference use the weights, `config.yaml`, and `dataset_statistics.json` from the same run directory.
 
-## RoboScope 推理与评测
+## RoboScope inference and evaluation
 
-评测加速代码位于
-[RoboScope-Kit 的 GroundingPI 分支](https://github.com/chris1220313648/RoboScope-Kit/tree/groundingpi-local-20261109)。
-它将仿真 worker 与模型副本分开调度，在多张 GPU 上并行执行回合；场景缓存复用已完成的专家有效性检查，
-减少重复评测不同 checkpoint 时的准备开销。history5 策略每次预测 32 步动作，分四个 8 步动作块执行。
+RoboScope schedules simulation workers and model replicas independently so episodes can run in parallel across multiple GPUs.
+The scene cache records which scenes the expert completed successfully, saving setup time when evaluating multiple checkpoints.
+The history5 policy predicts 32 steps at a time and executes them in four 8-step chunks.
+The implementation is on the [GroundingPI branch of RoboScope-Kit](https://github.com/chris1220313648/RoboScope-Kit/tree/groundingpi-local-20261109).
 
-以下流程采用 `robotwin-local-v1` 协议，分别报告 clean 和 randomized 成绩。
-新机器从第 1 步开始；已有环境和场景缓存时，设置工作区变量、准备 checkpoint 后直接使用第 5 步。
+The following workflow uses the `robotwin-local-v1` protocol and reports clean and randomized scores separately.
+On a new machine, start at step 1. If you already have the environments and a scene cache, set the workspace variables, prepare your checkpoint, and go to step 5.
 
-### 1. 准备工作区与代码
+### 1. Set up the workspace and clone the repositories
 
-使用 Linux x86_64 GPU 主机，先准备 NVIDIA 驱动及 Vulkan、CUDA Toolkit（含 `nvcc`）、
-`git`、`curl`、`unzip`、编译工具、`uv`，以及 `conda` 或 `micromamba`。
-下面的变量在同一个终端中使用，`WORKSPACE` 设置为绝对路径：
+Use a Linux x86_64 GPU host with an NVIDIA driver, Vulkan, the CUDA Toolkit (including `nvcc`), `git`, `curl`, `unzip`, build tools, `uv`, and either `conda` or `micromamba`.
+Set `WORKSPACE` to an absolute path and use the same shell for the following commands.
 
 ```bash
 export WORKSPACE=/path/to/groundingpi-workspace
@@ -163,7 +155,7 @@ export DISPLAY=''
 mkdir -p "$WORKSPACE/project" "$WORKSPACE/envs" "$WORKSPACE/simulation" "$WORKSPACE/experiments"
 ```
 
-评测入口按以下布局查找模型环境、仿真和相邻的 RoboScope-Kit 仓库：
+The evaluation launcher expects the model environment, simulator, and adjacent RoboScope-Kit checkout in the following locations.
 
 ```text
 <WORKSPACE>/
@@ -174,14 +166,14 @@ mkdir -p "$WORKSPACE/project" "$WORKSPACE/envs" "$WORKSPACE/simulation" "$WORKSP
 ├── envs/
 │   ├── starvla/
 │   ├── roboscope-kit/
-│   └── robotwin/                 # 指向构建出的仿真环境
+│   └── robotwin/                 # points to the built simulation environment
 ├── simulation/
-│   ├── robotwin-runtime/         # 仿真环境、源码和资源
-│   └── RoboTwin/                 # 指向 runtime 中的 RoboTwin
-└── experiments/                 # checkpoint、缓存和评测结果
+│   ├── robotwin-runtime/         # simulation environment, source code, and assets
+│   └── RoboTwin/                 # points to RoboTwin in the runtime directory
+└── experiments/                 # checkpoints, caches, and evaluation results
 ```
 
-克隆以下分支，获取 history5 训练、推理和自动调优支持：
+Clone these branches for history5 training, inference, and autotuning support.
 
 ```bash
 git clone --branch starvla-local-20261109 \
@@ -193,14 +185,12 @@ git clone --branch groundingpi-local-20261109 \
 cd "$STARVLA_ROOT"
 ```
 
-源仓库分别为 [StarVLA fork](https://github.com/chris1220313648/starVLA)、
-[GroundingPI fork](https://github.com/chris1220313648/GroundingPI) 和
-[RoboScope-Kit fork](https://github.com/chris1220313648/RoboScope-Kit)。
+The source repositories are the [StarVLA fork](https://github.com/chris1220313648/starVLA), [GroundingPI fork](https://github.com/chris1220313648/GroundingPI), and [RoboScope-Kit fork](https://github.com/chris1220313648/RoboScope-Kit).
 
-### 2. 安装模型、SDK 和仿真环境
+### 2. Install the model, SDK, and simulation environments
 
-模型环境使用本仓库的专用安装脚本；SDK 从克隆的 RoboScope-Kit 源码安装。
-以下命令在新环境目录中执行，已有对应环境时可跳过：
+Use this repository's setup script for the model environment and install the SDK from the RoboScope-Kit checkout.
+Run the commands below for each environment you need to create. Skip the setup for any environment that already exists.
 
 ```bash
 cd "$STARVLA_ROOT"
@@ -213,9 +203,8 @@ uv pip install --python "$SDK_PYTHON" -e "$KIT/packages/roboscope-kit"
 "$SDK_PYTHON" -c 'import roboscope_kit; print("RoboScope SDK ready")'
 ```
 
-RoboTwin 的环境、资源下载和依赖版本由
-[build-runtime.sh](https://github.com/chris1220313648/RoboScope-Kit/blob/groundingpi-local-20261109/benchmarks/robotwin/build-runtime.sh)
-统一管理。构建完成后，将其接到工作区的固定入口：
+RoboScope-Kit manages the RoboTwin environment, asset downloads, and dependency versions through [build-runtime.sh](https://github.com/chris1220313648/RoboScope-Kit/blob/groundingpi-local-20261109/benchmarks/robotwin/build-runtime.sh).
+After the build finishes, link the environment and simulator to the paths expected by the workspace.
 
 ```bash
 ROBOTWIN_RUNTIME="$WORKSPACE/simulation/robotwin-runtime"
@@ -225,21 +214,20 @@ ln -sT "$ROBOTWIN_RUNTIME/env" "$WORKSPACE/envs/robotwin"
 ln -sT "$ROBOTWIN_RUNTIME/RoboTwin" "$WORKSPACE/simulation/RoboTwin"
 ```
 
-构建脚本自动执行仿真 self-test，输出位于 `$ROBOTWIN_RUNTIME/self-test`。
-已有资源压缩包时，可在构建命令前设置
-`ROBOSCOPE_ROBOTWIN_ASSETS_DIR=/path/to/archives`，目录内放置
-`background_texture.zip`、`embodiments.zip` 和 `objects.zip`，脚本校验后直接使用。
+The build script runs the simulation self-test and writes its output to `$ROBOTWIN_RUNTIME/self-test`.
+To reuse existing asset archives, place `background_texture.zip`, `embodiments.zip`, and `objects.zip` in one directory and set `ROBOSCOPE_ROBOTWIN_ASSETS_DIR=/path/to/archives` before running the build command. The script verifies the archives before using them.
 
-### 3. 准备模型包与 checkpoint
+### 3. Prepare the model package and checkpoint
 
-将训练时使用的 GroundingPI 完整模型包放到本机；需要下载时，在 StarVLA 根目录运行：
+Place the full GroundingPI model package used for training on the evaluation machine.
+If you need to download it, run the following command from the StarVLA repository root.
 
 ```bash
 cd "$STARVLA_ROOT"
 "$STARVLA_PYTHON" examples/modelExtensions/GroundingPI/download_weights.py
 ```
 
-复制训练运行目录时，保留以下相对位置。模型加载器从权重文件的上两级目录读取配置和统计量：
+When copying a training run, preserve the layout below. The model loader reads the configuration and statistics from the directory two levels above the weights file.
 
 ```text
 train_b24/
@@ -248,22 +236,20 @@ train_b24/
 ├── final_model/
 │   └── pytorch_model.pt
 └── checkpoints/
-    └── steps_45000_pytorch_model.pt    # 也可选择中间 checkpoint
+    └── steps_45000_pytorch_model.pt    # an intermediate checkpoint is also valid
 ```
 
-在本机副本的 `config.yaml` 中，将 `framework.qwenvl.base_vlm` 指向本机完整模型包的绝对路径。
-历史帧、四元数约定、动作 horizon 和归一化统计量沿用训练配置。然后选择本次评测的权重和 GPU：
+In the local copy of `config.yaml`, set `framework.qwenvl.base_vlm` to the absolute path of the full model package.
+Keep the history settings, quaternion convention, action horizon, and normalization statistics from training. Select the weights and GPUs for evaluation.
 
 ```bash
 export CHECKPOINT=/path/to/train_b24/final_model/pytorch_model.pt
 export GPUS=0,1,2,3,4,5,6,7
 ```
 
-### 4. 首次运行：生成场景缓存并评测
+### 4. Build the scene cache and run the first evaluation
 
-首次在当前 RoboTwin 环境下评测时，使用 RoboScope-Kit 的
-[evaluate_local.py](https://github.com/chris1220313648/RoboScope-Kit/blob/groundingpi-local-20261109/examples/groundingpi/evaluate_local.py)。
-为本次运行选择尚不存在的输出目录：
+For the first evaluation in a given RoboTwin environment, choose an output directory that does not yet exist and run RoboScope-Kit's [evaluate_local.py](https://github.com/chris1220313648/RoboScope-Kit/blob/groundingpi-local-20261109/examples/groundingpi/evaluate_local.py).
 
 ```bash
 export EVAL_OUTPUT="$WORKSPACE/experiments/robotwin-first-eval"
@@ -275,12 +261,12 @@ export EVAL_OUTPUT="$WORKSPACE/experiments/robotwin-first-eval"
   --episodes 20
 ```
 
-入口为 clean 和 randomized 各 50 个任务扫描专家可完成的场景，每任务保存 20 个，
-然后依次执行 clean smoke、clean 正式评测、randomized smoke 和 randomized 正式评测。
-每个 smoke 运行首个任务的一个回合；每个正式场景运行 1,000 回合，共 2,000 回合。
-推理副本首次预测会检查与 StarVLA 原生推理的数值一致性。
+For each of the 50 tasks in each suite, the launcher scans for scenes the expert can complete and saves 20 per task.
+It runs the clean smoke test and full evaluation, followed by the randomized smoke test and full evaluation.
+Each smoke test runs one episode of the first task. Each full suite runs 1,000 episodes, for a total of 2,000 scored episodes.
+On its first prediction, each inference replica checks numerical agreement with native StarVLA inference.
 
-首次扫描的日志为 `scan-*.log`。运行目录同时保存可复用的缓存：
+The initial scan writes its logs to `scan-*.log`. The run directory also stores the reusable cache.
 
 ```text
 robotwin-first-eval/
@@ -288,17 +274,17 @@ robotwin-first-eval/
 ├── provenance.json
 ├── seed-hashes.json
 └── seed-cache/
-    ├── demo_clean/               # 50 个任务的 .pkl 文件
-    └── demo_randomized/          # 50 个任务的 .pkl 文件
+    ├── demo_clean/               # .pkl files for all 50 tasks
+    └── demo_randomized/          # .pkl files for all 50 tasks
 ```
 
-后续将该运行目录作为 `CACHE_SOURCE`。这里使用的是本地评测入口生成的完整缓存目录；
-构建脚本自带的 `seed-cache/` 是另一套入口使用的场景文件。
+Use the entire run directory as `CACHE_SOURCE` for subsequent evaluations.
+The `seed-cache/` distributed with the build script contains scene files for a different evaluation entry point.
 
-### 5. 后续运行：复用缓存评测
+### 5. Reuse the cache for subsequent evaluations
 
-设置 `CACHE_SOURCE` 为上一步的运行目录，或已有的同版本 RoboTwin 缓存目录。
-先检查任务集合、RoboTwin revision 和场景文件哈希：
+Set `CACHE_SOURCE` to the run directory from step 4 or an existing cache for the same RoboTwin revision.
+First, verify the task set, RoboTwin revision, and scene file hashes.
 
 ```bash
 cd "$STARVLA_ROOT"
@@ -308,22 +294,21 @@ bash examples/simBenchmarks/Robotwin/eval_files/evaluate_groundingpi_cached.sh \
   --check-cache
 ```
 
-成功时输出包含 `"passed": true` 和 `"cache_files": 100`。检查只读取缓存，可在模型加载前执行。
-本机已有缓存的默认位置是
-`/share/project/robot-rfm/robot-exp/usr/cjy/experiments/roboscope-groundingpi/cache_20261110_170840`。
+A successful check reports `"passed": true` and `"cache_files": 100`. The check reads the cache and can run before the model loads.
+The default location of the existing cache on this machine is `/share/project/robot-rfm/robot-exp/usr/cjy/experiments/roboscope-groundingpi/cache_20261110_170840`.
 
-跨机器复用时，复制上方列出的四项内容，在复制后的 `manifest.json` 中将以下字段改为本机绝对路径：
+To reuse the cache on another machine, copy all four entries shown in step 4. Update the following fields in the copied `manifest.json` to use absolute paths on the destination machine.
 
-| 字段 | 本机位置 |
+| Field | Local path |
 | --- | --- |
 | `runtime.benchmark_python` | `$WORKSPACE/envs/robotwin/bin/python` |
 | `runtime.benchmark_root` | `$WORKSPACE/simulation/RoboTwin` |
 | `runtime.deploy_policy_path` | `$WORKSPACE/simulation/RoboTwin/policy/Your_Policy/deploy_policy.yml` |
 
-启动器路径和新缓存路径由评测入口生成。`provenance.json` 与 `seed-hashes.json` 保留原记录；
-若本机 RoboTwin revision 与缓存不同，使用第 4 步在本机生成缓存。
+The evaluation launcher generates the launcher paths and new cache paths. Preserve the original records in `provenance.json` and `seed-hashes.json`.
+If the local RoboTwin revision differs from the cached revision, follow step 4 to generate a cache on this machine.
 
-选择另一个 checkpoint，并设置新的输出目录，启动双场景评测：
+Choose another checkpoint and a new output directory, then start the evaluation for both suites.
 
 ```bash
 export CHECKPOINT=/path/to/another_run/final_model/pytorch_model.pt
@@ -336,22 +321,22 @@ bash examples/simBenchmarks/Robotwin/eval_files/evaluate_groundingpi_cached.sh \
   --suites demo_clean demo_randomized
 ```
 
-缓存入口先完成两个场景的 smoke，再依次运行 clean 和 randomized 正式评测。
-每次评测会将场景缓存复制到自己的输出目录，保留本次使用的配置、哈希和结果。
+With a cached run, the launcher completes both smoke tests first, then runs the full clean suite followed by the full randomized suite.
+Each evaluation copies the scene cache into its own output directory, together with the configuration, hashes, and results for that run.
 
-### 6. 固定并发与自动调优
+### 6. Configure concurrency and autotuning
 
-默认使用固定并发：`--gpus` 指定 GPU 编号，每张卡启动一个模型副本；`--concurrency` 指定仿真 worker 总数，
-省略时等于 GPU 数。首次生成缓存的入口使用每卡一个 worker 和一个模型副本。
-两个入口的 smoke 都使用 GPU 列表中的第一张卡。
+Evaluation uses fixed concurrency by default. `--gpus` selects the GPU IDs, with one model replica on each GPU.
+`--concurrency` sets the total number of simulation workers and defaults to the number of GPUs.
+The initial cache-building run uses one worker and one model replica per GPU. Both launchers run their smoke tests on the first GPU in the list.
 
-| 用法 | 缓存评测参数 |
+| Setup | Cached evaluation arguments |
 | --- | --- |
-| 八卡双场景 | `--gpus 0,1,2,3,4,5,6,7 --concurrency 8 --suites demo_clean demo_randomized` |
-| 单卡双场景 | `--gpus 0 --concurrency 1 --suites demo_clean demo_randomized` |
-| 两卡仅 clean | `--gpus 0,1 --concurrency 2 --suites demo_clean` |
+| Eight GPUs, both suites | `--gpus 0,1,2,3,4,5,6,7 --concurrency 8 --suites demo_clean demo_randomized` |
+| One GPU, both suites | `--gpus 0 --concurrency 1 --suites demo_clean demo_randomized` |
+| Two GPUs, clean only | `--gpus 0,1 --concurrency 2 --suites demo_clean` |
 
-例如，用单卡只评测 clean：
+For example, run the clean suite on a single GPU as follows.
 
 ```bash
 export EVAL_OUTPUT="$WORKSPACE/experiments/robotwin-clean-single-gpu"
@@ -363,8 +348,8 @@ bash examples/simBenchmarks/Robotwin/eval_files/evaluate_groundingpi_cached.sh \
   --suites demo_clean
 ```
 
-缓存评测入口也支持 `--autotune`。RoboScope 在指定 GPU 上分别为 clean 和 randomized
-运行调优回合，选择仿真 worker 数 `K` 和模型副本数 `g`，然后自动开始正式评测：
+The cached evaluation launcher also supports `--autotune`. RoboScope runs tuning episodes on the selected GPUs for each suite independently.
+It selects the number of simulation workers `K` and model replicas `g`, then starts the full evaluation automatically.
 
 ```bash
 export EVAL_OUTPUT="$WORKSPACE/experiments/robotwin-autotune"
@@ -376,37 +361,35 @@ bash examples/simBenchmarks/Robotwin/eval_files/evaluate_groundingpi_cached.sh \
   --suites demo_clean demo_randomized
 ```
 
-`--autotune` 与 `--concurrency` 互斥；省略两者时仍使用固定并发。
-调优策略沿用缓存 manifest 的 `defaults.autotune_strategy`，未设置时使用 RoboScope 默认的 `diagonal`。
-调优在 smoke 通过后进行，探测回合独立保存，正式计分仍为每场景 50×20 回合。
-多个 worker 共享模型副本时，本仓库的
-[策略适配器](examples/simBenchmarks/Robotwin/eval_files/roboscope_policy.py)
-为每个回合保留独立的历史图像和待执行动作。
+`--autotune` and `--concurrency` are mutually exclusive. Omitting both uses fixed concurrency.
+Autotuning uses `defaults.autotune_strategy` from the cache manifest, falling back to RoboScope's default `diagonal` strategy if the field is absent.
+Tuning starts after the smoke tests pass. Probe episodes are stored separately, and each suite scores 20 episodes for each of its 50 tasks.
+When multiple workers share a model replica, the [policy adapter](examples/simBenchmarks/Robotwin/eval_files/roboscope_policy.py) keeps a separate image history and queue of pending actions for each episode.
 
-调优过程记录在 `<suite>/autotune/selection.json`，最终 `k`、`g` 写入
-`<suite>/result.json` 的 `autotune` 字段，并同步到
-`summary.json` 的 `suites.<suite>.autotune`。例如查看 clean 的搜索进度：
+The launcher records the tuning search in `<suite>/autotune/selection.json`. It writes the selected `k` and `g` to the `autotune` field in `<suite>/result.json` and to `suites.<suite>.autotune` in `summary.json`.
+Use the following command to inspect the search progress for the clean suite.
 
 ```bash
 "$SDK_PYTHON" -m json.tool "$EVAL_OUTPUT/demo_clean/autotune/selection.json"
 ```
 
-### 7. 查看进度和结果
+### 7. Monitor progress and read the results
 
-在另一个终端设置 `SDK_PYTHON` 和本次运行的 `EVAL_OUTPUT`，查看当前阶段：
+In a second terminal, set `SDK_PYTHON` and `EVAL_OUTPUT` for this run, then check the current stage.
 
 ```bash
 "$SDK_PYTHON" -m json.tool "$EVAL_OUTPUT/summary.json"
 ```
 
-进入某个场景后，可查看该场景的详细进度与日志。以下以 clean 正式评测为例：
+Once a suite starts, you can inspect its progress and log. For example, these commands show the full clean evaluation.
 
 ```bash
 "$SDK_PYTHON" -m json.tool "$EVAL_OUTPUT/demo_clean/progress.json"
 tail -n 60 "$EVAL_OUTPUT/demo_clean.log"
 ```
 
-全部完成时，`summary.json` 的 `state` 为 `complete`，`REPORT.md` 提供逐任务和场景汇总：
+When the run finishes, `state` in `summary.json` is `complete`. `REPORT.md` summarizes the results by task and suite.
+The following commands display the report and print a table of suite success rates.
 
 ```bash
 cat "$EVAL_OUTPUT/REPORT.md"
@@ -416,7 +399,7 @@ import sys
 
 summary = json.load(open(sys.argv[1]))
 print("State:", summary["state"])
-print("| 场景 | 成功次数 | 回合数 | 成功率 |")
+print("| Suite | Successes | Episodes | Success rate |")
 print("| --- | ---: | ---: | ---: |")
 for suite, values in summary["suites"].items():
     result = values["result"]
@@ -424,29 +407,29 @@ for suite, values in summary["suites"].items():
 PY
 ```
 
-| 输出 | 用途 |
+| Output | Contents |
 | --- | --- |
-| `summary.json`、`REPORT.md` | 运行状态、两种场景及逐任务成功率 |
-| `<suite>/result.json` | 对应场景的完整结果和计数 |
-| `<suite>/progress.json`、`<suite>.log` | 进度及场景日志 |
-| `<suite>/errors.jsonl`、`<suite>/workers/`、`<suite>/native-logs/` | 运行异常、worker 和仿真日志 |
-| `provenance.json`、`seed-hashes.json` | checkpoint 哈希、代码版本和场景来源 |
-| `parity-*.json` | 原生推理一致性检查 |
+| `summary.json`, `REPORT.md` | Run status and success rates by suite and task |
+| `<suite>/result.json` | Full results and counts for the suite |
+| `<suite>/progress.json`, `<suite>.log` | Suite progress and log |
+| `<suite>/errors.jsonl`, `<suite>/workers/`, `<suite>/native-logs/` | Runtime errors, worker logs, and simulator logs |
+| `provenance.json`, `seed-hashes.json` | Checkpoint hash, code revisions, and scene provenance |
+| `parity-*.json` | Numerical agreement checks against native inference |
 
-默认双场景结果各包含 1,000 回合，每任务 20 回合；smoke 单独存放在 `<suite>-smoke/`。
-任务未成功计入回合结果，仿真或模型异常记录在 `errors.jsonl`，对应日志用于定位问题。
+By default, each suite scores 1,000 episodes, with 20 episodes per task. Smoke test results are stored separately in `<suite>-smoke/`.
+Unsuccessful task attempts count toward the episode results. Simulation and model exceptions are recorded in `errors.jsonl` and can be investigated using the corresponding logs.
 
-## 代码与文档导航
+## Code and documentation
 
-| 内容 | 入口 |
+| Topic | Reference |
 | --- | --- |
-| 骨干加载、视觉语言输入与 tokenizer | [GroundingPIInterface](starVLA/model/modules/vlm/GroundingPI.py) |
-| π0.5 动作专家与训练／推理 | [GroundingPIPI05](starVLA/model/framework/VLM4A/GroundingPIPI05.py) |
-| LeRobot v3 数据适配 | [robotwin_eef_lerobot_dataset.py](examples/simBenchmarks/Robotwin/train_files/robotwin_eef_lerobot_dataset.py) |
-| EEF 转换与历史帧索引 | [robotwin_eef.py](examples/simBenchmarks/Robotwin/robotwin_eef.py) |
-| 环境安装及其他动作框架 | [GroundingPI 模型说明](examples/modelExtensions/GroundingPI/README.md) |
-| 数据校验与训练入口 | [groundingpi_robotwin.py](examples/simBenchmarks/Robotwin/train_files/groundingpi_robotwin.py) |
-| RoboScope 评测组织 | [evaluate_groundingpi_cached.py](examples/simBenchmarks/Robotwin/eval_files/evaluate_groundingpi_cached.py) |
+| Backbone loading, vision-language inputs, and tokenizer | [GroundingPIInterface](starVLA/model/modules/vlm/GroundingPI.py) |
+| π0.5 action expert, training, and inference | [GroundingPIPI05](starVLA/model/framework/VLM4A/GroundingPIPI05.py) |
+| LeRobot v3 dataset adapter | [robotwin_eef_lerobot_dataset.py](examples/simBenchmarks/Robotwin/train_files/robotwin_eef_lerobot_dataset.py) |
+| End-effector conversions and history frame indexing | [robotwin_eef.py](examples/simBenchmarks/Robotwin/robotwin_eef.py) |
+| Environment setup and other action frameworks | [GroundingPI model guide](examples/modelExtensions/GroundingPI/README.md) |
+| Data validation and training entry point | [groundingpi_robotwin.py](examples/simBenchmarks/Robotwin/train_files/groundingpi_robotwin.py) |
+| RoboScope evaluation scheduling | [evaluate_groundingpi_cached.py](examples/simBenchmarks/Robotwin/eval_files/evaluate_groundingpi_cached.py) |
 
-接入其他 benchmark 时，复用公共训练器与模型接口，在数据和策略适配层定义相机、语言、状态、动作及归一化约定。
-按数据检查、训练 smoke、checkpoint 重载、仿真 smoke 和完整评测逐步验证，并保存配置、代码版本和结果。
+To add a benchmark, reuse the shared trainer and model interfaces. Define the camera, language, state, action, and normalization conventions in the dataset and policy adapters.
+Validate the data, run a training smoke test, reload the checkpoint, and run a simulation smoke test before the full evaluation. Save the configuration, code revisions, and results.
