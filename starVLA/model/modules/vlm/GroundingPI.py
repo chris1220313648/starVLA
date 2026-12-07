@@ -15,6 +15,19 @@ def _vision_block_forward(block, forward, *args, **kwargs):
     return forward(*args, **kwargs)
 
 
+def user_content(num_images, text, labels=None):
+    """Place each optional view label immediately before its image."""
+    if labels and len(labels) != num_images:
+        raise ValueError("Expected one label per image")
+    content = []
+    for i in range(num_images):
+        if labels:
+            content.append({"type": "text", "text": labels[i]})
+        content.append({"type": "image", "image": "provided"})
+    content.append({"type": "text", "text": text})
+    return content
+
+
 def expand_image_tokens(prompt, counts, image_token="<|image_pad|>"):
     parts = prompt.split(image_token)
     if len(parts) != len(counts) + 1 or any(n <= 0 for n in counts):
@@ -41,6 +54,60 @@ def collate_history_images(examples, *, image_processor):
 
 def groundingpi_task_prompt(language):
     return f"Task: {str(language).strip()};\n"
+
+
+def groundingpi_action_prompt(language):
+    return groundingpi_task_prompt(language) + "Action: "
+
+
+class PimBatchPrefix:
+    """Opaque to Accelerate device traversal. All rows of the collated list share this object."""
+    def __init__(self, text, images, view_counts):
+        self.text = dict(text)
+        self.images = dict(images)
+        self.view_counts = view_counts
+        self.pinned = False
+
+    def pin_memory(self):
+        # PyTorch visits each example; pin the underlying batch tensors only on the first visit.
+        if not self.pinned:
+            self.text = {k: v.pin_memory() for k, v in self.text.items()}
+            self.images = {k: v.pin_memory() for k, v in self.images.items()}
+            self.pinned = True
+        return self
+
+    @staticmethod
+    def inputs(examples, device):
+        # ponytail: whole collated batches only; re-pack rows from text/images if subsets are ever needed.
+        first = examples[0]["pim_prefix"]
+        if len(examples) != len(first.view_counts) or any(
+            e["pim_prefix"] is not first or e["pim_row"] != i for i, e in enumerate(examples)
+        ):
+            raise ValueError("Prepared PIM batches must be passed whole and in collate order")
+        return BatchFeature(data={**first.text, **first.images}).to(device, non_blocking=True)
+
+
+def collate_pim_multiview(examples, *, processor, template):
+    from deployment.model_server.tools.image_tools import to_pil_preserve
+
+    images = to_pil_preserve([e["image"] for e in examples])
+    if not images or any(not views for views in images):
+        raise ValueError("Each PIM example requires images")
+    view_counts = [len(views) for views in images]
+    flat = [im for views in images for im in views]
+    patches = processor.image_processor(images=flat, return_tensors="pt")
+    prompts = [groundingpi_action_prompt(e["lang"]) for e in examples]
+    labels = [e["image_labels"] for e in examples] if any(e.get("image_labels") for e in examples) else None
+    text = GroundingPIInterface.pack_text(processor, template, patches["image_grid_thw"], view_counts,
+                                          prompts, view_labels=labels)
+    prefix = PimBatchPrefix(text, patches, view_counts)
+    batch = []
+    for row, example in enumerate(examples):
+        sample = example.copy()
+        del sample["image"]
+        sample.update(pim_prefix=prefix, pim_row=row)
+        batch.append(sample)
+    return batch
 
 
 def collate_history_training(examples, *, processor, cot_prompt, template):
@@ -106,20 +173,21 @@ class GroundingPIInterface(nn.Module):
     def generate(self, **kwargs):
         return self.model.generate(**kwargs)
 
-    def build_qwenvl_inputs(self, images, instructions, solutions=None, allow_missing_solutions=False, **kwargs):
+    def build_qwenvl_inputs(self, images, instructions, solutions=None, allow_missing_solutions=False, view_labels=None, **kwargs):
         if not images or len(images) != len(instructions) or (solutions is not None and len(solutions) != len(images)):
             raise ValueError("Images, instructions and solutions must batch-align")
         flat_images = [image for views in images for image in views]
         image_inputs = self.processor.image_processor(images=flat_images, return_tensors="pt") if flat_images else {}
         return self.build_inputs_from_patches(
-            image_inputs, [len(views) for views in images], instructions, solutions, allow_missing_solutions
+            image_inputs, [len(views) for views in images], instructions, solutions, allow_missing_solutions,
+            view_labels=view_labels,
         )
 
-    def build_inputs_from_patches(self, image_inputs, num_views, instructions, solutions=None, allow_missing_solutions=False, *, worker_text=None):
+    def build_inputs_from_patches(self, image_inputs, num_views, instructions, solutions=None, allow_missing_solutions=False, *, worker_text=None, view_labels=None):
         if worker_text is None:
             template = self.config.datasets.vla_data.get("CoT_prompt", "{instruction}")
             inputs = self.pack_text(self.processor, template, image_inputs.get("image_grid_thw", []),
-                                    num_views, instructions, solutions, allow_missing_solutions)
+                                    num_views, instructions, solutions, allow_missing_solutions, view_labels)
         else:
             padding = {"input_ids": self.processor.tokenizer.pad_token_id, "labels": -100}
             inputs = {k: nn.utils.rnn.pad_sequence([row[k] for row in worker_text], batch_first=True,
@@ -128,7 +196,8 @@ class GroundingPIInterface(nn.Module):
         return BatchFeature(data={**inputs, **image_inputs}).to(self.model.device)
 
     @staticmethod
-    def pack_text(processor, template, grids, num_views, instructions, solutions=None, allow_missing_solutions=False):
+    def pack_text(processor, template, grids, num_views, instructions, solutions=None, allow_missing_solutions=False,
+                  view_labels=None):
         if len(num_views) != len(instructions) or (solutions is not None and len(solutions) != len(num_views)):
             raise ValueError("Images, instructions and solutions must batch-align")
         merge = processor.image_processor.merge_size ** 2
@@ -140,8 +209,8 @@ class GroundingPIInterface(nn.Module):
         offset = 0
         tokenizer = processor.tokenizer
         for i, (n, instruction) in enumerate(zip(num_views, instructions)):
-            content = [{"type": "image", "image": "provided"} for _ in range(n)]
-            content.append({"type": "text", "text": template.replace("{instruction}", instruction)})
+            content = user_content(n, template.replace("{instruction}", instruction),
+                                   view_labels[i] if view_labels else None)
             messages = [{"role": "user", "content": content}]
             render_kwargs = dict(tokenize=False, enable_thinking=False)
             prefix = processor.apply_chat_template(messages, add_generation_prompt=True, **render_kwargs)

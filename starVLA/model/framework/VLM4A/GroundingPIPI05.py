@@ -19,8 +19,11 @@ from deployment.model_server.tools.image_tools import to_pil_preserve
 from starVLA.model.framework.base_framework import baseframework
 from starVLA.model.framework.VLM4A._groundingpi_config import grounding_config
 from starVLA.model.framework.VLM4A.PI0 import _norm, _gated_residual
+from starVLA.model.framework.VLM4A._pim_flash_mask import FlashMaskLayout, JointFlashMasks
 from starVLA.model.modules.action_model.OpenPI_ActionHead import GemmaDims, OpenPI05ActionHead
-from starVLA.model.modules.vlm.GroundingPI import GroundingPIInterface, groundingpi_task_prompt
+from starVLA.model.modules.vlm.GroundingPI import (
+    GroundingPIInterface, PimBatchPrefix, groundingpi_action_prompt, groundingpi_task_prompt,
+)
 from starVLA.model.modules.action_model.fast_ActionHeader import Fast_Action_Tokenizer
 from starVLA.model.tools import FRAMEWORK_REGISTRY
 
@@ -58,6 +61,7 @@ class GroundingPIPI05(baseframework):
         self.attn_implementation = str(self.config.framework.qwenvl.attn_implementation)
         if self.vlm_attention_mode == 'causal' and self.attn_implementation not in ('sdpa', 'flash_attention_2'):
             raise ValueError('Causal PI05 requires sdpa or flash_attention_2')
+        self.reuse_pim_attention_mask = bool(self.config.framework.get('reuse_pim_attention_mask', False))
         self.knowledge_insulation = bool(self.config.framework.get("knowledge_insulation", False))
         self.cot_loss_weight = float(self.config.framework.get('cot_loss_weight', 0.0))
         if not np.isfinite(self.cot_loss_weight) or self.cot_loss_weight < 0:
@@ -120,8 +124,6 @@ class GroundingPIPI05(baseframework):
             if not self.knowledge_insulation and not self.cot_loss_weight:
                 module.requires_grad_(False)
         self.validate_attention_layout()
-        self._gradient_norms = {}
-        self._updated = {}
         watched = {'backbone': self.language_model.layers[0].self_attn.k_proj.weight,
                    'expert': self.action_model.layers[0].self_attn.q_proj.weight,
                    'time': self.action_model.time_mlp_in.weight,
@@ -131,6 +133,8 @@ class GroundingPIPI05(baseframework):
         if self.knowledge_insulation:
             watched['lm_head'] = self.qwen_vl_interface.model.lm_head.weight
         self._watched = watched
+        self._gradient_norms = {}
+        self._updated = {}
         self._initial_samples = {k: p.detach().flatten()[:256].float().cpu().clone() for k, p in watched.items()}
         for name, parameter in watched.items():
             def record(grad, name=name):
@@ -152,7 +156,7 @@ class GroundingPIPI05(baseframework):
                 raise ValueError('Prefix/expert head dimensions do not match')
 
     def _prefix_prompts(self, examples):
-        prompts = ([groundingpi_task_prompt(e["lang"]) + 'Action: ' for e in examples]
+        prompts = ([groundingpi_action_prompt(e["lang"]) for e in examples]
                    if self.continuous_state else
                    [state_prompt(e['lang'], e['state'], self.state_dim) for e in examples])
         if self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1'):
@@ -162,6 +166,10 @@ class GroundingPIPI05(baseframework):
     def _prefix_inputs(self, examples, solutions=None):
         if not examples:
             raise ValueError('At least one example is required')
+        if "pim_prefix" in examples[0]:
+            if solutions is not None:
+                raise ValueError("Prepared PIM multiview batches do not include assistant targets")
+            return PimBatchPrefix.inputs(examples, self.qwen_vl_interface.model.device)
         kwargs = dict(solutions=solutions, allow_missing_solutions=True) if solutions is not None else {}
         if 'pixel_values' in examples[0]:
             grids = [e['image_grid_thw'] for e in examples]
@@ -188,6 +196,9 @@ class GroundingPIPI05(baseframework):
         elif self.cot_training_mode == 'separate_head_v1':
             if any(len(views) != 3 or any(image.size != (320, 240) for image in views) for views in images):
                 raise ValueError('Separate-view CoT requires three 320x240 images per sample')
+        if any(e.get('image_labels') for e in examples):
+            # Labeled multi-view input: '# <view>' precedes each image of the sample.
+            kwargs['view_labels'] = [e['image_labels'] for e in examples]
         return self.qwen_vl_interface.build_qwenvl_inputs(images, self._prefix_prompts(examples), **kwargs)
 
     def prepare_prefix(self, examples):
@@ -216,6 +227,8 @@ class GroundingPIPI05(baseframework):
         return q, k, v.transpose(1, 2), gate
 
     def _attend(self, q, k, v, valid_keys, *, causal=False):
+        if isinstance(valid_keys, FlashMaskLayout):
+            return valid_keys.attend(q, k, v, causal=causal)
         if self.vlm_attention_mode == 'causal' and self.attn_implementation == 'flash_attention_2':
             # Actions use unequal Q/KV lengths. Their queries are the final,
             # unpadded suffix; masked CoT keys are removed by varlen packing.
@@ -245,6 +258,8 @@ class GroundingPIPI05(baseframework):
         return _gated_residual(hidden, out, gate)
 
     def _prefix_layer(self, index, prefix, mask, positions):
+        if isinstance(mask, JointFlashMasks):
+            mask = mask.prefix
         layer = self.language_model.layers[index]
         q, k, v, gate = self._qkv(layer, prefix, None, positions, prefix=True)
         # Last prefix output is unused: actions read the pre-attention K/V.
@@ -256,7 +271,11 @@ class GroundingPIPI05(baseframework):
         layer = self.action_model.layers[index]
         q, k, v, gate = self._qkv(layer, suffix, cond, positions, prefix=False)
         k, v = torch.cat((prefix_k.to(k.dtype), k), dim=2), torch.cat((prefix_v.to(v.dtype), v), dim=2)
-        valid = torch.cat((mask, torch.ones(suffix.shape[:2], dtype=torch.bool, device=mask.device)), dim=1)
+        if isinstance(mask, JointFlashMasks):
+            valid = mask.action
+        else:
+            action_mask = torch.ones(suffix.shape[:2], dtype=torch.bool, device=mask.device)
+            valid = torch.cat((mask, action_mask), dim=1)
         return self._finish(layer, suffix, self._attend(q, k, v, valid), gate, cond)
 
     def _joint_layer(self, index, prefix, suffix, cond, mask, prefix_pos, action_pos):
@@ -272,6 +291,10 @@ class GroundingPIPI05(baseframework):
     def velocity(self, prefix, mask, noisy_actions, time, cache=None, state=None):
         suffix, _, _, cond = self.action_model.embed_action_suffix(state, noisy_actions, time)
         prefix_pos, action_pos = self._positions(mask)
+        if (self.reuse_pim_attention_mask and self.training and cache is None
+                and self.vlm_attention_mode == 'causal' and self.attn_implementation == 'flash_attention_2'
+                and mask.ndim == 2 and mask.dtype == torch.bool and suffix.shape[1] > 0):
+            mask = JointFlashMasks.from_batch(mask, suffix.shape[1])
         for index in range(len(self.action_model.layers)):
             if cache is not None:
                 if self.training and self.gradient_checkpointing:
@@ -433,8 +456,9 @@ class GroundingPIPI05(baseframework):
             velocity = self.velocity(prefix, mask, noisy, time, state=self._continuous_state(examples))
         if self.continuous_state:
             valid = torch.as_tensor(np.stack([e['action_mask'] for e in examples]), device=actions.device, dtype=torch.bool)
-            if valid.shape != actions.shape[:2] or not valid.any():
-                raise ValueError('Expected a nonempty action_mask of shape (B,H)')
+            # (B,H) masks whole steps; (B,H,D) also masks per-dimension targets such as absent arms.
+            if valid.shape not in (actions.shape[:2], actions.shape) or not valid.any():
+                raise ValueError('Expected a nonempty action_mask of shape (B,H) or (B,H,D)')
             loss = F.mse_loss(velocity.float()[valid], target.float()[valid])
         else:
             loss = F.mse_loss(velocity.float(), target.float())

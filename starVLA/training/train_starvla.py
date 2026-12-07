@@ -16,6 +16,7 @@ import gc
 import json
 import os
 import time
+from datetime import timedelta
 from pathlib import Path
 from typing import Tuple
 
@@ -23,6 +24,7 @@ from typing import Tuple
 import numpy as np
 import torch
 import torch.distributed as dist
+import torch.distributed.distributed_c10d as _c10d
 
 # NPU support: import torch_npu and enable automatic CUDA→NPU mapping.
 # On GPU-only environments this is a no-op (ImportError is silently ignored).
@@ -35,7 +37,7 @@ except ImportError:
 import wandb
 from accelerate import Accelerator, DeepSpeedPlugin
 from accelerate.logging import get_logger
-from accelerate.utils import DistributedType, set_seed
+from accelerate.utils import DistributedType, InitProcessGroupKwargs, set_seed
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 from tqdm import tqdm
@@ -49,8 +51,23 @@ from starVLA.training.trainer_utils.config_tracker import AccessTrackedConfig, w
 from starVLA.training.trainer_utils.trainer_tools import TrainerUtils, build_param_lr_groups, setup_optimizer_and_scheduler, normalize_dotlist_args
 
 deepspeed_plugin = None if os.environ.get("STARVLA_DISABLE_DEEPSPEED") == "1" else DeepSpeedPlugin()
-accelerator = Accelerator(deepspeed_plugin=deepspeed_plugin)
+# Cold first batches can take minutes. DeepSpeed's ZeRO subgroups use the module
+# timeout, while Accelerate configures the default process group separately.
+_nccl_timeout = timedelta(seconds=int(os.environ.get("STARVLA_NCCL_TIMEOUT_S", "3600")))
+_c10d.default_pg_nccl_timeout = _c10d.default_pg_timeout = _nccl_timeout
+accelerator = Accelerator(deepspeed_plugin=deepspeed_plugin, kwargs_handlers=[InitProcessGroupKwargs(timeout=_nccl_timeout)])
 accelerator.print(accelerator.state)
+
+
+def _training_barrier(training_accelerator):
+    """Tell NCCL which local rank device participates even before its first tensor collective."""
+    if not dist.is_initialized():
+        training_accelerator.wait_for_everyone()
+    elif dist.get_backend() == "nccl" and training_accelerator.device.type == "cuda":
+        device_id = training_accelerator.device.index
+        dist.barrier(device_ids=[torch.cuda.current_device() if device_id is None else device_id])
+    else:
+        dist.barrier()
 
 
 def _unwrap_model(accelerator, model):
@@ -70,6 +87,25 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
 # Initialize logger
 logger = get_logger(__name__)
+
+
+WEIGHT_FILES = {"safetensors": "model.safetensors", "pt": "pytorch_model.pt"}
+
+
+def _save_weights(state_dict, prefix, save_format):
+    """Write ``prefix + file name`` via a temporary file, so a crash never leaves a truncated checkpoint."""
+    if save_format not in WEIGHT_FILES:
+        raise ValueError(f"Unsupported save_format `{save_format}`. Expected `pt` or `safetensors`.")
+    path = prefix + WEIGHT_FILES[save_format]
+    partial = path + ".partial"
+    if save_format == "safetensors":
+        from safetensors.torch import save_file
+
+        save_file(state_dict, partial)
+    else:
+        torch.save(state_dict, partial)
+    os.replace(partial, path)
+    return path
 
 
 def load_fast_tokenizer():
@@ -94,10 +130,10 @@ def prepare_data(cfg, accelerator, output_dir) -> DataLoader:
     vla_train_dataloader = build_dataloader(cfg=cfg, dataset_py=cfg.datasets.vla_data.dataset_py)
 
     accelerator.dataloader_config.dispatch_batches = False
-    if cfg.datasets.vla_data.get('preprocess_history_images', False):
+    if getattr(cfg.datasets.vla_data, 'preprocess_history_images', False):
         accelerator.dataloader_config.non_blocking = True
     if dist.is_initialized():
-        dist.barrier()
+        _training_barrier(accelerator)
     return vla_train_dataloader
 
 
@@ -188,7 +224,7 @@ class VLATrainer(TrainerUtils):
             "true",
             "yes",
         }:
-            self.accelerator.wait_for_everyone()
+            _training_barrier(self.accelerator)
             return
         if self.accelerator.is_main_process:
             try:
@@ -206,7 +242,7 @@ class VLATrainer(TrainerUtils):
         # Rendezvous after rank-0 W&B init. Otherwise a slow or failing init on
         # rank 0 lets the other ranks reach the first collective alone and
         # eventually hit an NCCL watchdog timeout.
-        self.accelerator.wait_for_everyone()
+        _training_barrier(self.accelerator)
 
     def _save_initial_configs(self):
         """Save full config and training script at the very start of training."""
@@ -281,16 +317,7 @@ class VLATrainer(TrainerUtils):
         if self.accelerator.is_main_process:
             save_format = getattr(self.config.trainer, "save_format", "pt")
             checkpoint_path = os.path.join(self.checkpoint_dir, f"steps_{self.completed_steps}")
-
-            state_dict = _get_state_dict(self.accelerator, self.model)
-            if save_format == "safetensors":
-                from safetensors.torch import save_file
-
-                save_file(state_dict, checkpoint_path + "_model.safetensors")
-            elif save_format == "pt":
-                torch.save(state_dict, checkpoint_path + "_pytorch_model.pt")
-            else:
-                raise ValueError(f"Unsupported save_format `{save_format}`. Expected `pt` or `safetensors`.")
+            _save_weights(_get_state_dict(self.accelerator, self.model), checkpoint_path + "_", save_format)
 
             summary_data = {"steps": self.completed_steps}
             with open(os.path.join(self.config.output_dir, "summary.jsonl"), "a") as f:
@@ -303,7 +330,7 @@ class VLATrainer(TrainerUtils):
                 self.config.save_accessed_config(output_dir / "config.yaml", use_original_values=False)
                 logger.info("✅ Configuration files saved")
 
-        self.accelerator.wait_for_everyone()
+        _training_barrier(self.accelerator)
 
     def _log_metrics(self, metrics):
         """Record training metrics."""
@@ -448,7 +475,7 @@ class VLATrainer(TrainerUtils):
 
         del examples
         if dist.is_initialized():
-            dist.barrier()
+            _training_barrier(self.accelerator)
         return step_metrics
 
     def _log_training_config(self):
@@ -507,15 +534,7 @@ class VLATrainer(TrainerUtils):
             save_format = getattr(self.config.trainer, "save_format", "pt")
             final_checkpoint = os.path.join(self.config.output_dir, "final_model")
             os.makedirs(final_checkpoint, exist_ok=True)
-            state_dict = _get_state_dict(self.accelerator, self.model)
-            if save_format == "safetensors":
-                from safetensors.torch import save_file
-
-                save_file(state_dict, os.path.join(final_checkpoint, "model.safetensors"))
-            elif save_format == "pt":
-                torch.save(state_dict, os.path.join(final_checkpoint, "pytorch_model.pt"))
-            else:
-                raise ValueError(f"Unsupported save_format `{save_format}`. Expected `pt` or `safetensors`.")
+            _save_weights(_get_state_dict(self.accelerator, self.model), final_checkpoint + os.sep, save_format)
             logger.info(f"Training complete. Final model saved at {final_checkpoint}")
 
         if self.accelerator.is_main_process and getattr(self, "_wandb_enabled", False):
@@ -524,7 +543,7 @@ class VLATrainer(TrainerUtils):
             except Exception:
                 pass
 
-        self.accelerator.wait_for_everyone()
+        _training_barrier(self.accelerator)
 
 
 def configure_gradient_accumulation(cfg, training_accelerator):
@@ -574,7 +593,7 @@ def main(cfg, *, dedicated_process=False) -> None:
 
     logger.info("... and that's all, folks!")
     if dist.is_initialized():
-        dist.barrier()
+        _training_barrier(accelerator)
         dist.destroy_process_group()
 
 
@@ -604,7 +623,7 @@ if __name__ == "__main__":
     if cfg.is_debug and dist.is_initialized() and dist.get_rank() == 0:
         import debugpy
 
-        debugpy.listen(("0.0.0.0", 10092))
+        debugpy.listen(("127.0.0.1", 10092))  # attach through `ssh -L 10092:localhost:10092`
         print("🔍 Rank 0 waiting for debugger attach on port 10092...")
         debugpy.wait_for_client()
 

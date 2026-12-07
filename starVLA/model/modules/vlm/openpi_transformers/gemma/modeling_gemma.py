@@ -417,6 +417,8 @@ class GemmaModel(GemmaPreTrainedModel):
         **kwargs: Unpack[TransformersKwargs],
     ) -> BaseModelOutputWithPast:
         """
+        cache_position (`torch.LongTensor` of shape `(sequence_length,)`, *optional*):
+            Positions of the input tokens in the key/value cache.
         adarms_cond (`torch.Tensor` of shape `(batch_size, cond_dim)`, *optional*):
             Condition vector for OpenPI AdaRMS layers.
         """
@@ -510,6 +512,8 @@ class GemmaForCausalLM(GemmaPreTrainedModel, GenerationMixin):
         **kwargs: Unpack[TransformersKwargs],
     ) -> CausalLMOutputWithPast:
         r"""
+        cache_position (`torch.LongTensor` of shape `(sequence_length,)`, *optional*):
+            Positions of the input tokens in the key/value cache.
         adarms_cond (`torch.Tensor` of shape `(batch_size, cond_dim)`, *optional*):
             Condition vector for OpenPI AdaRMS layers.
 

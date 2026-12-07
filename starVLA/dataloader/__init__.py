@@ -1,5 +1,6 @@
 import json
 import os
+from functools import partial
 from accelerate.logging import get_logger
 import numpy as np
 from torch.utils.data import DataLoader
@@ -35,7 +36,7 @@ def save_dataset_statistics(dataset_statistics, run_dir):
 
 def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here only is get dataset, we need mv dataloader to here
 
-    if dataset_py in ("lerobot_datasets", "robotwin_eef", "robotwin_eef_lerobot", "robodojo_eef_lerobot"):
+    if dataset_py in ("lerobot_datasets", "robotwin_eef", "robotwin_eef_lerobot", "robodojo_eef_lerobot", "v00_eef_lerobot"):
         from starVLA.dataloader.lerobot_datasets import get_vla_dataset, collate_fn
         vla_dataset_cfg = cfg.datasets.vla_data
 
@@ -45,6 +46,9 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
             from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_lerobot_dataset import get_vla_dataset
         elif dataset_py == "robodojo_eef_lerobot":
             from examples.simBenchmarks.RoboDojo.train_files.robodojo_eef_lerobot_dataset import get_vla_dataset
+        elif dataset_py == "v00_eef_lerobot":
+            # Samples are drawn inside the dataset from a per-index RNG; keep the sampler sequential.
+            from starVLA.dataloader.v00_eef_lerobot import get_vla_dataset
         vla_dataset = get_vla_dataset(
             data_cfg=vla_dataset_cfg,
             balance_dataset_weights=vla_dataset_cfg.get("balance_dataset_weights", False),
@@ -52,7 +56,6 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
         )
         num_workers = int(vla_dataset_cfg.get("num_workers", 4))
         if vla_dataset_cfg.get("preprocess_history_images", False):
-            from functools import partial
             from transformers import AutoProcessor
             from starVLA.model.modules.vlm.GroundingPI import collate_history_images
 
@@ -70,6 +73,25 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
                 processor.tokenizer.padding_side = "left"
                 collate_fn = partial(collate_history_training, processor=processor, cot_prompt=cfg.framework.cot_prompt,
                                      template=vla_dataset_cfg.get("CoT_prompt", "{instruction}"))
+        if vla_dataset_cfg.get("preprocess_pim_multiview", False):
+            from transformers import AutoProcessor
+            from starVLA.model.modules.vlm.GroundingPI import collate_pim_multiview
+
+            standard_pim = (
+                dataset_py == "v00_eef_lerobot" and cfg.framework.name == "GroundingPIPI05"
+                and vla_dataset_cfg.get("image_input_mode") == "multi_view"
+                and not vla_dataset_cfg.get("history_frames", 0)
+                and cfg.framework.action_model.get("state_representation") == "continuous_expert_token"
+                and cfg.framework.get("cot_training_mode", "legacy") == "legacy"
+                and not cfg.framework.get("cot_loss_weight", 0)
+                and not cfg.framework.get("knowledge_insulation", False)
+            )
+            if not standard_pim:
+                raise ValueError("preprocess_pim_multiview requires standard continuous-state PIM multiview training")
+            processor = AutoProcessor.from_pretrained(cfg.framework.qwenvl.base_vlm, trust_remote_code=True)
+            processor.tokenizer.padding_side = "left"
+            collate_fn = partial(collate_pim_multiview, processor=processor,
+                                 template=vla_dataset_cfg.get("CoT_prompt", "{instruction}"))
         dataloader_kwargs = {
             "batch_size": cfg.datasets.vla_data.per_device_batch_size,
             "collate_fn": collate_fn,

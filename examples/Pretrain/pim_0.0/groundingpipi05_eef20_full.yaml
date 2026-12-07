@@ -1,0 +1,134 @@
+# GroundingPIPI05 multi-source pretraining mix on LeRobot v3 v0_0 EEF fields, no history frames.
+# State/action = left/right xyz + rot6d (converted online from wxyz quaternions) + gripper = 20-D.
+# Prepared index + global min/max statistics are written to datasets.vla_data.data_root_dir.
+# Launch with launch_multinode.sh in this folder; every value below is what trains
+# (the launcher only adds the data directory and run name).
+run_id: null  # set by launch_multinode.sh
+run_root_dir: playground/Checkpoints
+seed: 42
+is_debug: false
+wandb_project: groundingpi
+wandb_entity: null
+version_id: '0.21'
+framework:
+  name: GroundingPIPI05
+  vlm_attention_mode: causal
+  reuse_pim_attention_mask: true
+  qwenvl:
+    backbone: groundingpi
+    base_vlm: playground/Pretrained_models/GroundingPI-nano-base-stage3
+    attn_implementation: flash_attention_2
+    enable_gradient_checkpointing: true
+    vit_gradient_checkpointing: true
+  action_model:
+    action_dim: 20
+    state_dim: 20
+    action_horizon: 32
+    expert_width: 1024
+    expert_mlp_dim: 4096
+    num_inference_steps: 10
+    state_representation: continuous_expert_token
+datasets:
+  vla_data:
+    dataset_py: v00_eef_lerobot
+    data_root_dir: null  # set by the launcher: this version's data copy in the node's /dev/shm
+    data_mix: v00_eef20
+    stats_key: v00_eef20
+    # P(source) is proportional to weight * frames: all 1.0 = proportional to frame counts.
+    # Inside a source, sub-datasets are drawn proportional to frames, then one frame uniformly.
+    # Sub-datasets are every directory with meta/info.json (metadata_audit/ copies are skipped).
+    # cameras: composite slots head/left/right -> ordered video-key candidates (missing -> black).
+    # Single-arm sources (right arm only) get a zero-filled, loss-masked left arm.
+    sources:
+      - name: molmoact2
+        path: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/MolmoAct2-BimanualYAM-Dataset_Lerobotv3_eef_v0.0
+        weight: 1.0
+      - name: robocoin
+        path: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/robocoin_Lerobotv3_unified_part_v0_0
+        weight: 1.0
+      - name: droid
+        path: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/DreamZero-DROID-Data_Lerobotv3_v0_0
+        weight: 1.0
+        cameras: {head: [left], left: [], right: [wrist]}  # exterior-1 as head, wrist on the right slot
+      - name: interndata_a1_sim
+        path: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/InternData-A1-sim_v0_0
+        weight: 0.1
+      - name: galbot
+        path: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/galbot_Lerobotv3_v0_0
+        weight: 1.0
+      - name: agibot_beta
+        path: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/agibot-beta_v0_0
+        weight: 0.3
+        # No meta/episodes: episodes/video offsets are rebuilt from the data parquet and mp4
+        # frame counts (sub-datasets whose files do not align are rejected). Quaternions are xyzw.
+        episode_source: rebuild
+      - name: rh20t
+        path: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/RoboInter-Data_Lerobotv3/lerobot_rh20t_anno_v0_0
+        weight: 1.0
+        # Euler state + delta actions: the next absolute state is used as the action target.
+        # v0_0 meta/episodes has no video columns; they come from the pre-unified backup
+        # (lengths and global offsets are checked per episode).
+        episode_source:
+          backup_episodes: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/RoboInter-Data_Lerobotv3/lerobot_rh20t_anno/.rh20t_pre_unified_backup_20261117T062026Z/meta/episodes
+          episode_map: provenance/episode_index_map.parquet
+          video_keys: {head: primary, right: wrist}
+      # abc-130k_v0_0 is not usable yet: its data/ is a symlink into /home/zhouziyang/... that
+      # does not resolve on this cluster, and it has only joint fields (no v0_0 EEF fields).
+      # - name: abc_130k
+      #   path: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/abc-130k_v0_0
+      #   weight: 1.0
+    # Full data: no subset or episode limits.
+    # Statistics are estimated from stats_episodes_per_subset random episodes of every sub-dataset.
+    max_subsets_per_source: null
+    max_episodes_per_subset: null
+    stats_episodes_per_subset: 8
+    action_horizon: 32
+    # abs: absolute poses. state_rel_so3: xyz_k - xyz_t and R_k @ R_t^T (rot6d) relative to the
+    # current state t for every chunk step; grippers stay absolute.
+    action_representation: state_rel_so3
+    samples_per_epoch: null  # null = total frames
+    per_device_batch_size: 64
+    # multi_view: one image per available view (head, left wrist, right wrist); missing views are
+    # left out. image_label_format is placed right before each image (Qwen add_vision_id style,
+    # 'Picture {index}: ' for plain numbering; view is Head View / Left-Wrist View /
+    # Right-Wrist View). Each view keeps its aspect ratio: sides snapped to multiples of image_factor
+    # (28 = patch 14 x 2x2 merge), area <= image_max_pixels (50176 -> <= 64 tokens per view;
+    # 640x360 -> 280x168 = 60 tokens). composite = previous single 320x384 canvas.
+    image_input_mode: multi_view
+    preprocess_pim_multiview: true
+    image_factor: 28
+    image_max_pixels: 50176
+    image_label_format: 'Picture {index} ({view}): '
+    invalid_video_ranges_file: ${oc.env:PIM_VERSION_DIR}/invalid_video_ranges_verified_v3.json
+    num_workers: 8
+    image_layout: picture_n_views_head_left_right
+    color_jitter: 0.0
+trainer:
+  max_train_steps: 36000
+  num_warmup_steps: 500
+  health_check_interval: 100
+  save_interval: 5000
+  eval_interval: 1000000000
+  learning_rate:
+    base: 5.0e-05
+    qwen_vl_interface: 5.0e-05
+    action_model: 5.0e-04
+  freeze_modules: ''
+  loss_scale:
+    vla: 1.0
+    vlm: 0.0
+  gradient_accumulation_steps: 1
+  gradient_checkpointing: true
+  lr_scheduler_type: cosine_with_min_lr
+  scheduler_specific_kwargs:
+    min_lr_rate: 0.2
+  gradient_clipping: 1.0
+  optimizer:
+    name: AdamW
+    betas:
+    - 0.9
+    - 0.95
+    eps: 1.0e-08
+    weight_decay: 0.0
+  weight_decay: 0.0
+  logging_frequency: 10
