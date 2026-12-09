@@ -39,71 +39,10 @@ def state_prompt(instruction, state, state_dim):
     return f'Task: {task}, State: {" ".join(map(str, bins.tolist()))};\nAction: '
 
 
-@FRAMEWORK_REGISTRY.register('GroundingPIPI05')
-class GroundingPIPI05(baseframework):
-    def __init__(self, config=None, **kwargs):
-        super().__init__()
-        self.config = grounding_config(config, 'GroundingPIPI05')
-        # Reading these contracts also retains them in accessed-only checkpoint
-        # configs, which the policy server uses before constructing the model.
-        data_cfg = self.config.datasets.vla_data
-        if not data_cfg.get('include_state', True) or not data_cfg.get('normalize_state_on_server', True):
-            raise ValueError('GroundingPIPI05 requires state input and server-side state normalization')
-        cfg = self.config.framework.action_model
-        self.action_dim = int(cfg.get('action_dim', 7))
-        self.action_horizon = int(cfg.get('action_horizon', 16))
-        self.state_dim = int(cfg.get('state_dim', 8))
-        self.num_inference_steps = int(cfg.get('num_inference_steps', 10))
-        self.gradient_checkpointing = bool(self.config.framework.qwenvl.enable_gradient_checkpointing)
-        self.vlm_attention_mode = str(self.config.framework.get('vlm_attention_mode', 'prefix_bidirectional'))
-        if self.vlm_attention_mode not in ('causal', 'prefix_bidirectional'):
-            raise ValueError('Unsupported vlm_attention_mode')
-        self.attn_implementation = str(self.config.framework.qwenvl.attn_implementation)
-        if self.vlm_attention_mode == 'causal' and self.attn_implementation not in ('sdpa', 'flash_attention_2'):
-            raise ValueError('Causal PI05 requires sdpa or flash_attention_2')
-        self.reuse_pim_attention_mask = bool(self.config.framework.get('reuse_pim_attention_mask', False))
-        self.knowledge_insulation = bool(self.config.framework.get("knowledge_insulation", False))
-        self.cot_loss_weight = float(self.config.framework.get('cot_loss_weight', 0.0))
-        if not np.isfinite(self.cot_loss_weight) or self.cot_loss_weight < 0:
-            raise ValueError('cot_loss_weight must be finite and nonnegative')
-        if self.cot_loss_weight and self.knowledge_insulation:
-            raise ValueError('CoT supervision and knowledge insulation cannot be combined')
-        self.cot_training_mode = str(self.config.framework.get('cot_training_mode', 'legacy'))
-        self.cot_profile = str(self.config.framework.get('cot_profile', 'groundingpi_target_only'))
-        if self.cot_profile not in ('groundingpi_target_only', 'groundingpi_extended'):
-            raise ValueError('Unsupported cot_profile')
-        if data_cfg.get('cot_profile', self.cot_profile) != self.cot_profile:
-            raise ValueError('Dataset and model cot_profile disagree')
-        if self.cot_training_mode not in ('legacy', 'shared_canvas_v1', 'history_canvas_v1', 'separate_head_v1'):
-            raise ValueError('Unsupported cot_training_mode')
-        self.history_frames = int(data_cfg.get('history_frames', 0))
-        self.config.datasets.vla_data.get('history_stride', 40)
-        self.cot_prompt = str(self.config.framework.get('cot_prompt', ''))
-        if self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1') and (not self.cot_loss_weight or not self.cot_prompt.strip()):
-            raise ValueError('Shared canvas CoT requires a positive loss weight and a prompt')
-        self.state_representation = str(cfg.get('state_representation', 'discrete_text'))
-        if self.state_representation not in ('discrete_text', 'continuous_expert_token'):
-            raise ValueError('Unsupported state_representation')
-        self.continuous_state = self.state_representation == 'continuous_expert_token'
-        if self.continuous_state:
-            # Read serving contracts so accessed-only checkpoints retain them.
-            self.observation_image_size = data_cfg.get('obs_image_size', [384, 320])
-            self.image_layout = data_cfg.get('image_layout', 'head_top_wrists_bottom')
-            self.quaternion_order = data_cfg.get('quaternion_order', 'xyzw')
-            if self.quaternion_order not in ('xyzw', 'wxyz'):
-                raise ValueError('Unsupported quaternion_order')
-        if self.continuous_state and self.knowledge_insulation:
-            raise ValueError('Continuous expert state tokens do not yet support knowledge insulation')
-        self.qwen_vl_interface = GroundingPIInterface(self.config)
-        # Text supervision needs the pretrained vocabulary head.
-        if self.knowledge_insulation:
-            self.fast_tokenizer = Fast_Action_Tokenizer(cfg.get("fast_tokenizer", "playground/Pretrained_models/fast"))
-            self.fast_tokenizer.fast_tokenizer.time_horizon = self.action_horizon
-            self.fast_tokenizer.fast_tokenizer.action_dim = self.action_dim
-            if self.fast_tokenizer.fast_tokenizer.vocab_size != self.config.framework.qwenvl.action_vocab_size:
-                raise ValueError("FAST vocabulary size must match action_vocab_size")
-        elif not self.cot_loss_weight:
-            self.qwen_vl_interface.model.lm_head = nn.Identity()
+class PI05PrefixExpert(baseframework):
+    """PI05 block attention and action expert shared by the GroundingPI and Qwen3-VL prefixes."""
+
+    def _init_action_expert(self, cfg, *, kv_only_final_layer):
         text = self.language_model.config
         dims = GemmaDims(width=int(cfg.get('expert_width', 1024)), depth=text.num_hidden_layers,
                          mlp_dim=int(cfg.get('expert_mlp_dim', 4096)),
@@ -115,23 +54,15 @@ class GroundingPIPI05(baseframework):
             self.action_model.state_encoder = nn.Sequential(
                 nn.Linear(self.state_dim, dims.width), nn.ReLU(), nn.Linear(dims.width, dims.width))
         self.action_model.gemma_expert.lm_head = nn.Identity()
-        # FP32 master weights in the small expert; BF16 attention under autocast.
-        # The final prefix layer's output and final norm cannot affect action K/V.
-        # Keep their pretrained parameters but exclude them from the optimizer.
-        last = self.language_model.layers[-1]
-        for module in (last.self_attn.q_proj, last.self_attn.q_norm, last.self_attn.o_proj,
-                       last.post_attention_layernorm, last.mlp, self.language_model.norm):
-            if not self.knowledge_insulation and not self.cot_loss_weight:
+        if kv_only_final_layer:
+            # Only the final layer's K/V feed the action stream.
+            last = self.language_model.layers[-1]
+            for module in (last.self_attn.q_proj, last.self_attn.q_norm, last.self_attn.o_proj,
+                           last.post_attention_layernorm, last.mlp, self.language_model.norm):
                 module.requires_grad_(False)
         self.validate_attention_layout()
-        watched = {'backbone': self.language_model.layers[0].self_attn.k_proj.weight,
-                   'expert': self.action_model.layers[0].self_attn.q_proj.weight,
-                   'time': self.action_model.time_mlp_in.weight,
-                   'decoder': self.action_model.action_out_proj.weight}
-        if self.continuous_state:
-            watched['state'] = self.action_model.state_encoder[0].weight
-        if self.knowledge_insulation:
-            watched['lm_head'] = self.qwen_vl_interface.model.lm_head.weight
+
+    def _watch_parameters(self, watched):
         self._watched = watched
         self._gradient_norms = {}
         self._updated = {}
@@ -154,64 +85,6 @@ class GroundingPIPI05(baseframework):
                     raise ValueError(f'Prefix/expert {name} attention dimensions do not match')
             if prefix.self_attn.head_dim != expert.self_attn.head_dim:
                 raise ValueError('Prefix/expert head dimensions do not match')
-
-    def _prefix_prompts(self, examples):
-        prompts = ([groundingpi_action_prompt(e["lang"]) for e in examples]
-                   if self.continuous_state else
-                   [state_prompt(e['lang'], e['state'], self.state_dim) for e in examples])
-        if self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1'):
-            prompts = [prompt.removesuffix('Action: ') + self.cot_prompt for prompt in prompts]
-        return prompts
-
-    def _prefix_inputs(self, examples, solutions=None):
-        if not examples:
-            raise ValueError('At least one example is required')
-        if "pim_prefix" in examples[0]:
-            if solutions is not None:
-                raise ValueError("Prepared PIM multiview batches do not include assistant targets")
-            return PimBatchPrefix.inputs(examples, self.qwen_vl_interface.model.device)
-        kwargs = dict(solutions=solutions, allow_missing_solutions=True) if solutions is not None else {}
-        if 'pixel_values' in examples[0]:
-            grids = [e['image_grid_thw'] for e in examples]
-            if (self.history_frames != 4 and self.cot_training_mode != 'history_canvas_v1') or any(len(grid) != 5 for grid in grids):
-                raise ValueError('Preprocessed history inputs require five views per example')
-            image_inputs = dict(pixel_values=torch.cat([e['pixel_values'] for e in examples]),
-                                image_grid_thw=torch.tensor([row for grid in grids for row in grid]))
-            prompts = self._prefix_prompts(examples)
-            if solutions is not None and len(solutions) == len(examples):
-                encoded = [e.get('history_text') for e in examples]
-                if all(row is not None and row[0] == prompt and row[1] == answer
-                       for row, prompt, answer in zip(encoded, prompts, solutions)):
-                    kwargs['worker_text'] = [row[2] for row in encoded]
-            return self.qwen_vl_interface.build_inputs_from_patches(
-                image_inputs, [len(grid) for grid in grids], prompts, **kwargs
-            )
-        if any(not e['image'] for e in examples):
-            raise ValueError('Each example requires images')
-        images = to_pil_preserve([e['image'] for e in examples])
-        if self.history_frames or self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1'):
-            count = 5 if self.history_frames or self.cot_training_mode == 'history_canvas_v1' else 1
-            if any(len(views) != count or any(im.size != (320, 384) for im in views) for views in images):
-                raise ValueError(f'Canvas input requires {count} 320x384 composites per sample')
-        elif self.cot_training_mode == 'separate_head_v1':
-            if any(len(views) != 3 or any(image.size != (320, 240) for image in views) for views in images):
-                raise ValueError('Separate-view CoT requires three 320x240 images per sample')
-        if any(e.get('image_labels') for e in examples):
-            # Labeled multi-view input: '# <view>' precedes each image of the sample.
-            kwargs['view_labels'] = [e['image_labels'] for e in examples]
-        return self.qwen_vl_interface.build_qwenvl_inputs(images, self._prefix_prompts(examples), **kwargs)
-
-    def prepare_prefix(self, examples):
-        inputs = self._prefix_inputs(examples)
-        return self._embed_inputs(inputs), inputs.attention_mask.bool()
-
-    def _embed_inputs(self, inputs):
-        core = self.qwen_vl_interface.model.model
-        embeddings = core.get_input_embeddings()(inputs.input_ids)
-        features = torch.cat(core.get_image_features(inputs.pixel_values, inputs.image_grid_thw), dim=0)
-        features = features.to(embeddings)
-        image_mask, _ = core.get_placeholder_mask(inputs.input_ids, embeddings, image_features=features)
-        return embeddings.masked_scatter(image_mask, features)
 
     def _qkv(self, layer, hidden, cond, positions, *, prefix):
         normalized, gate = _norm(layer.input_layernorm, hidden, cond)
@@ -277,6 +150,165 @@ class GroundingPIPI05(baseframework):
             action_mask = torch.ones(suffix.shape[:2], dtype=torch.bool, device=mask.device)
             valid = torch.cat((mask, action_mask), dim=1)
         return self._finish(layer, suffix, self._attend(q, k, v, valid), gate, cond)
+
+    def _continuous_state(self, examples):
+        if not self.continuous_state:
+            return None
+        state = np.stack([np.asarray(e['state'], dtype=np.float32).reshape(-1) for e in examples])
+        if state.shape != (len(examples), self.state_dim) or not np.isfinite(state).all():
+            raise ValueError(f'Expected finite state of shape (B,{self.state_dim})')
+        return torch.as_tensor(state, device=next(self.parameters()).device, dtype=torch.float32)
+
+    @torch.no_grad()
+    def training_health_check(self):
+        for name, parameter in self._watched.items():
+            changed = not torch.equal(parameter.detach().flatten()[:256].float().cpu(), self._initial_samples[name])
+            self._updated[name] = self._updated.get(name, False) or changed
+        norms = {name: float(norm) for name, norm in self._gradient_norms.items()}
+        result = {'representative_grad_norms': norms,
+                  'representative_parameters_updated': dict(self._updated),
+                  'peak_allocated_gib': torch.cuda.max_memory_allocated() / 2**30,
+                  'stop': not all(np.isfinite(v) for v in norms.values())}
+        if torch.distributed.is_initialized():
+            ranks = [None] * torch.distributed.get_world_size()
+            torch.distributed.all_gather_object(ranks, result)
+            result = dict(result, ranks=ranks)
+        return result
+
+
+@FRAMEWORK_REGISTRY.register('GroundingPIPI05')
+class GroundingPIPI05(PI05PrefixExpert):
+    def __init__(self, config=None, **kwargs):
+        super().__init__()
+        self.config = grounding_config(config, 'GroundingPIPI05')
+        # Reading these contracts also retains them in accessed-only checkpoint
+        # configs, which the policy server uses before constructing the model.
+        data_cfg = self.config.datasets.vla_data
+        if not data_cfg.get('include_state', True) or not data_cfg.get('normalize_state_on_server', True):
+            raise ValueError('GroundingPIPI05 requires state input and server-side state normalization')
+        cfg = self.config.framework.action_model
+        self.action_dim = int(cfg.get('action_dim', 7))
+        self.action_horizon = int(cfg.get('action_horizon', 16))
+        self.state_dim = int(cfg.get('state_dim', 8))
+        self.num_inference_steps = int(cfg.get('num_inference_steps', 10))
+        self.gradient_checkpointing = bool(self.config.framework.qwenvl.enable_gradient_checkpointing)
+        self.vlm_attention_mode = str(self.config.framework.get('vlm_attention_mode', 'prefix_bidirectional'))
+        if self.vlm_attention_mode not in ('causal', 'prefix_bidirectional'):
+            raise ValueError('Unsupported vlm_attention_mode')
+        self.attn_implementation = str(self.config.framework.qwenvl.attn_implementation)
+        if self.vlm_attention_mode == 'causal' and self.attn_implementation not in ('sdpa', 'flash_attention_2'):
+            raise ValueError('Causal PI05 requires sdpa or flash_attention_2')
+        self.reuse_pim_attention_mask = bool(self.config.framework.get('reuse_pim_attention_mask', False))
+        self.knowledge_insulation = bool(self.config.framework.get("knowledge_insulation", False))
+        self.cot_loss_weight = float(self.config.framework.get('cot_loss_weight', 0.0))
+        if not np.isfinite(self.cot_loss_weight) or self.cot_loss_weight < 0:
+            raise ValueError('cot_loss_weight must be finite and nonnegative')
+        if self.cot_loss_weight and self.knowledge_insulation:
+            raise ValueError('CoT supervision and knowledge insulation cannot be combined')
+        self.cot_training_mode = str(self.config.framework.get('cot_training_mode', 'legacy'))
+        self.cot_profile = str(self.config.framework.get('cot_profile', 'groundingpi_target_only'))
+        if self.cot_profile not in ('groundingpi_target_only', 'groundingpi_extended'):
+            raise ValueError('Unsupported cot_profile')
+        if data_cfg.get('cot_profile', self.cot_profile) != self.cot_profile:
+            raise ValueError('Dataset and model cot_profile disagree')
+        if self.cot_training_mode not in ('legacy', 'shared_canvas_v1', 'history_canvas_v1', 'separate_head_v1'):
+            raise ValueError('Unsupported cot_training_mode')
+        self.history_frames = int(data_cfg.get('history_frames', 0))
+        self.config.datasets.vla_data.get('history_stride', 40)
+        self.cot_prompt = str(self.config.framework.get('cot_prompt', ''))
+        if self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1') and (not self.cot_loss_weight or not self.cot_prompt.strip()):
+            raise ValueError('Shared canvas CoT requires a positive loss weight and a prompt')
+        self.state_representation = str(cfg.get('state_representation', 'discrete_text'))
+        if self.state_representation not in ('discrete_text', 'continuous_expert_token'):
+            raise ValueError('Unsupported state_representation')
+        self.continuous_state = self.state_representation == 'continuous_expert_token'
+        if self.continuous_state:
+            # Read serving contracts so accessed-only checkpoints retain them.
+            self.observation_image_size = data_cfg.get('obs_image_size', [384, 320])
+            self.image_layout = data_cfg.get('image_layout', 'head_top_wrists_bottom')
+            self.quaternion_order = data_cfg.get('quaternion_order', 'xyzw')
+            if self.quaternion_order not in ('xyzw', 'wxyz'):
+                raise ValueError('Unsupported quaternion_order')
+        if self.continuous_state and self.knowledge_insulation:
+            raise ValueError('Continuous expert state tokens do not yet support knowledge insulation')
+        self.qwen_vl_interface = GroundingPIInterface(self.config)
+        # Text supervision needs the pretrained vocabulary head.
+        if self.knowledge_insulation:
+            self.fast_tokenizer = Fast_Action_Tokenizer(cfg.get("fast_tokenizer", "playground/Pretrained_models/fast"))
+            self.fast_tokenizer.fast_tokenizer.time_horizon = self.action_horizon
+            self.fast_tokenizer.fast_tokenizer.action_dim = self.action_dim
+            if self.fast_tokenizer.fast_tokenizer.vocab_size != self.config.framework.qwenvl.action_vocab_size:
+                raise ValueError("FAST vocabulary size must match action_vocab_size")
+        elif not self.cot_loss_weight:
+            self.qwen_vl_interface.model.lm_head = nn.Identity()
+        self._init_action_expert(cfg, kv_only_final_layer=not (self.knowledge_insulation or self.cot_loss_weight))
+        watched = {'backbone': self.language_model.layers[0].self_attn.k_proj.weight,
+                   'expert': self.action_model.layers[0].self_attn.q_proj.weight,
+                   'time': self.action_model.time_mlp_in.weight,
+                   'decoder': self.action_model.action_out_proj.weight}
+        if self.continuous_state:
+            watched['state'] = self.action_model.state_encoder[0].weight
+        if self.knowledge_insulation:
+            watched['lm_head'] = self.qwen_vl_interface.model.lm_head.weight
+        self._watch_parameters(watched)
+
+    def _prefix_prompts(self, examples):
+        prompts = ([groundingpi_action_prompt(e["lang"]) for e in examples]
+                   if self.continuous_state else
+                   [state_prompt(e['lang'], e['state'], self.state_dim) for e in examples])
+        if self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1'):
+            prompts = [prompt.removesuffix('Action: ') + self.cot_prompt for prompt in prompts]
+        return prompts
+
+    def _prefix_inputs(self, examples, solutions=None):
+        if not examples:
+            raise ValueError('At least one example is required')
+        if "pim_prefix" in examples[0]:
+            if solutions is not None:
+                raise ValueError("Prepared PIM multiview batches do not include assistant targets")
+            return PimBatchPrefix.inputs(examples, self.qwen_vl_interface.model.device)
+        kwargs = dict(solutions=solutions, allow_missing_solutions=True) if solutions is not None else {}
+        if 'pixel_values' in examples[0]:
+            grids = [e['image_grid_thw'] for e in examples]
+            if (self.history_frames != 4 and self.cot_training_mode != 'history_canvas_v1') or any(len(grid) != 5 for grid in grids):
+                raise ValueError('Preprocessed history inputs require five views per example')
+            image_inputs = dict(pixel_values=torch.cat([e['pixel_values'] for e in examples]),
+                                image_grid_thw=torch.tensor([row for grid in grids for row in grid]))
+            prompts = self._prefix_prompts(examples)
+            if solutions is not None and len(solutions) == len(examples):
+                encoded = [e.get('history_text') for e in examples]
+                if all(row is not None and row[0] == prompt and row[1] == answer
+                       for row, prompt, answer in zip(encoded, prompts, solutions)):
+                    kwargs['worker_text'] = [row[2] for row in encoded]
+            return self.qwen_vl_interface.build_inputs_from_patches(
+                image_inputs, [len(grid) for grid in grids], prompts, **kwargs
+            )
+        if any(not e['image'] for e in examples):
+            raise ValueError('Each example requires images')
+        images = to_pil_preserve([e['image'] for e in examples])
+        if self.history_frames or self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1'):
+            count = 5 if self.history_frames or self.cot_training_mode == 'history_canvas_v1' else 1
+            if any(len(views) != count or any(im.size != (320, 384) for im in views) for views in images):
+                raise ValueError(f'Canvas input requires {count} 320x384 composites per sample')
+        elif self.cot_training_mode == 'separate_head_v1':
+            if any(len(views) != 3 or any(image.size != (320, 240) for image in views) for views in images):
+                raise ValueError('Separate-view CoT requires three 320x240 images per sample')
+        if any(e.get('image_labels') for e in examples):
+            # Labeled multi-view input: '# <view>' precedes each image of the sample.
+            kwargs['view_labels'] = [e['image_labels'] for e in examples]
+        return self.qwen_vl_interface.build_qwenvl_inputs(images, self._prefix_prompts(examples), **kwargs)
+
+    def prepare_prefix(self, examples):
+        inputs = self._prefix_inputs(examples)
+        return self._embed_inputs(inputs), inputs.attention_mask.bool()
+
+    def _embed_inputs(self, inputs):
+        core = self.qwen_vl_interface.model.model
+        embeddings = core.get_input_embeddings()(inputs.input_ids)
+        features = torch.cat(core.get_image_features(inputs.pixel_values, inputs.image_grid_thw), dim=0)
+        features = features.to(embeddings)
+        image_mask, _ = core.get_placeholder_mask(inputs.input_ids, embeddings, image_features=features)
+        return embeddings.masked_scatter(image_mask, features)
 
     def _joint_layer(self, index, prefix, suffix, cond, mask, prefix_pos, action_pos):
         prefix, k, v = self._prefix_layer(index, prefix, mask, prefix_pos)
@@ -432,14 +464,6 @@ class GroundingPIPI05(baseframework):
         cot_loss, count = self._cot_loss(hidden, inputs.labels, examples)
         return velocity, cot_loss, count
 
-    def _continuous_state(self, examples):
-        if not self.continuous_state:
-            return None
-        state = np.stack([np.asarray(e['state'], dtype=np.float32).reshape(-1) for e in examples])
-        if state.shape != (len(examples), self.state_dim) or not np.isfinite(state).all():
-            raise ValueError(f'Expected finite state of shape (B,{self.state_dim})')
-        return torch.as_tensor(state, device=next(self.parameters()).device, dtype=torch.float32)
-
     def forward(self, examples, noise=None, time=None, **kwargs):
         actions = np.stack([e['action'] for e in examples])
         expected = (len(examples), self.action_horizon, self.action_dim)
@@ -486,19 +510,3 @@ class GroundingPIPI05(baseframework):
                 time = torch.full((len(examples),), 1 - step / steps, device=device, dtype=torch.float32)
                 actions = actions - self.velocity(None, mask, actions, time, cache=cache, state=state).float() / steps
         return {'normalized_actions': actions.float().cpu().numpy()}
-
-    @torch.no_grad()
-    def training_health_check(self):
-        for name, parameter in self._watched.items():
-            changed = not torch.equal(parameter.detach().flatten()[:256].float().cpu(), self._initial_samples[name])
-            self._updated[name] = self._updated.get(name, False) or changed
-        norms = {name: float(norm) for name, norm in self._gradient_norms.items()}
-        result = {'representative_grad_norms': norms,
-                  'representative_parameters_updated': dict(self._updated),
-                  'peak_allocated_gib': torch.cuda.max_memory_allocated() / 2**30,
-                  'stop': not all(np.isfinite(v) for v in norms.values())}
-        if torch.distributed.is_initialized():
-            ranks = [None] * torch.distributed.get_world_size()
-            torch.distributed.all_gather_object(ranks, result)
-            result = dict(result, ranks=ranks)
-        return result

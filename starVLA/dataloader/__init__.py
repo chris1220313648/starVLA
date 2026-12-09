@@ -78,7 +78,7 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
             from starVLA.model.modules.vlm.GroundingPI import collate_pim_multiview
 
             standard_pim = (
-                dataset_py == "v00_eef_lerobot" and cfg.framework.name == "GroundingPIPI05"
+                dataset_py == "v00_eef_lerobot" and cfg.framework.name in ("GroundingPIPI05", "Qwen3VLPI05")
                 and vla_dataset_cfg.get("image_input_mode") == "multi_view"
                 and not vla_dataset_cfg.get("history_frames", 0)
                 and cfg.framework.action_model.get("state_representation") == "continuous_expert_token"
