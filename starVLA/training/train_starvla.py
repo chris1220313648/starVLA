@@ -206,6 +206,9 @@ class VLATrainer(TrainerUtils):
             self.vla_train_dataloader,
         )
 
+        epoch_updates = self.config.trainer.get("updates_per_epoch")
+        if epoch_updates and len(self.vla_train_dataloader) != epoch_updates * self.accelerator.gradient_accumulation_steps:
+            raise ValueError("Sharded dataloader length disagrees with the ODE epoch schedule")
         self._init_wandb()
 
     def _calculate_total_batch_size(self):
@@ -272,6 +275,9 @@ class VLATrainer(TrainerUtils):
 
         pretrained_checkpoint = getattr(self.config.trainer, "pretrained_checkpoint", None)
         is_resume = getattr(self.config.trainer, "is_resume", False)
+        verify_expert = getattr(self.config.trainer, "verify_pretrained_action_model", False)
+        if verify_expert and (is_resume or not pretrained_checkpoint):
+            raise ValueError("Verified post-training requires pretrained_checkpoint and is_resume=false")
         self.resume_from_checkpoint = pretrained_checkpoint
 
         if is_resume:
@@ -289,7 +295,10 @@ class VLATrainer(TrainerUtils):
 
         if pretrained_checkpoint:
             reload_modules = getattr(self.config.trainer, "reload_modules", None)
-            self.model = self.load_pretrained_backbones(self.model, pretrained_checkpoint, reload_modules=reload_modules)
+            self.model = self.load_pretrained_backbones(
+                self.model, pretrained_checkpoint, reload_modules=reload_modules, verify_action_model=verify_expert,
+                verify_backbone=self.config.trainer.get("verify_pretrained_backbone", False)
+            )
             self.completed_steps = 0
             self.resume_from_checkpoint = pretrained_checkpoint
             logger.info(f"Loaded pretrained checkpoint: {pretrained_checkpoint}, steps: {self.completed_steps}")
@@ -334,7 +343,9 @@ class VLATrainer(TrainerUtils):
 
     def _log_metrics(self, metrics):
         """Record training metrics."""
-        if self.completed_steps % self.config.trainer.logging_frequency:
+        epoch_updates = self.config.trainer.get('updates_per_epoch')
+        epoch_end = epoch_updates and self.completed_steps % epoch_updates == 0
+        if self.completed_steps % self.config.trainer.logging_frequency and not epoch_end:
             return
         device = self.accelerator.device
         peak_fraction = torch.tensor(torch.cuda.max_memory_reserved(device) / torch.cuda.get_device_properties(device).total_memory,
@@ -351,7 +362,9 @@ class VLATrainer(TrainerUtils):
             for i, group in enumerate(self.optimizer.param_groups):
                 group_name = group.get("name", str(i))
                 metrics[f"learning_rate/{group_name}"] = last_lrs[i] if i < len(last_lrs) else last_lrs[-1]
-            metrics["epoch"] = round(self.completed_steps / len(self.vla_train_dataloader), 2)
+            metrics["epoch"] = round(self.completed_steps / (epoch_updates or len(self.vla_train_dataloader)), 2)
+            if epoch_updates:
+                metrics["samples_per_second"] = self.total_batch_size / metrics["timing/optimizer_step"]
             with open(Path(self.config.output_dir) / "metrics.jsonl", "a") as handle:
                 handle.write(json.dumps({"step": self.completed_steps, **metrics}) + "\n")
             if getattr(self, "_wandb_enabled", False):
@@ -572,7 +585,7 @@ def main(cfg, *, dedicated_process=False) -> None:
     configure_gradient_accumulation(cfg, accelerator)
 
     output_dir = setup_directories(cfg=cfg)
-    if cfg.framework.get("knowledge_insulation", False):
+    if cfg.framework.get("knowledge_insulation", False) or cfg.framework.get("action_model", {}).get("ode_field"):
         set_seed(cfg.seed)
     vla = build_framework(cfg)
     vla_train_dataloader = prepare_data(cfg=cfg, accelerator=accelerator, output_dir=output_dir)

@@ -250,7 +250,7 @@ class TrainerUtils:
         return num_params, num_trainable_params
 
     @staticmethod
-    def load_pretrained_backbones(model, checkpoint_path=None, reload_modules=None):
+    def load_pretrained_backbones(model, checkpoint_path=None, reload_modules=None, *, verify_action_model=False, verify_backbone=False):
         """
         load checkpoint:
         - if reload_modules is set, load by path part
@@ -259,6 +259,10 @@ class TrainerUtils:
         return:
             replace, loaded_modules: list of module paths that successfully loaded parameters; if global load, then ["<full_model>"]
         """
+        if verify_action_model and (not checkpoint_path or reload_modules):
+            raise ValueError("Action expert verification requires a full pretrained checkpoint")
+        if verify_backbone and (not checkpoint_path or reload_modules != "qwen_vl_interface"):
+            raise ValueError("ODE backbone initialization requires exactly qwen_vl_interface")
         if not checkpoint_path:
             return []
         if _dist_rank() == 0:
@@ -269,12 +273,18 @@ class TrainerUtils:
 
                 checkpoint = load_file(checkpoint_path)
             else:
-                checkpoint = torch.load(checkpoint_path, map_location="cpu")
+                checkpoint = torch.load(checkpoint_path, map_location="cpu", mmap=verify_action_model or verify_backbone)
         except Exception as e:
             raise RuntimeError(f"❌ loading checkpoint failed: {e}")
 
         loaded_modules = []
 
+        if verify_backbone:
+            prefix = "qwen_vl_interface."
+            expected = {prefix + k for k in model.qwen_vl_interface.state_dict()}
+            inherited = {k for k in checkpoint if not k.startswith("action_model.")}
+            if not expected or expected != inherited:
+                raise ValueError("PIM checkpoint and ODE backbone keys differ")
         if reload_modules:  # partial load
             module_paths = [p.strip() for p in reload_modules.split(",") if p.strip()]
             for path in module_paths:
@@ -287,6 +297,12 @@ class TrainerUtils:
                     sub_state_dict = {k[len(prefix) :]: v for k, v in checkpoint.items() if k.startswith(prefix)}
                     if sub_state_dict:
                         module.load_state_dict(sub_state_dict, strict=True)
+                        if verify_backbone:
+                            for name, tensor in module.state_dict().items():
+                                if not torch.equal(tensor.cpu(), sub_state_dict[name]):
+                                    raise ValueError(f"Pretrained backbone tensor differs: {name}")
+                            if _dist_rank() == 0:
+                                print(f"Verified {len(sub_state_dict)} PIM backbone tensors", flush=True)
                         if _dist_rank() == 0:
                             print(f"✅ parameters loaded to module '{path}'")
                         loaded_modules.append(path)
@@ -296,7 +312,16 @@ class TrainerUtils:
                     print(f"❌ cannot find module path: {path}")
         else:  # full load
             try:
-                model.load_state_dict(checkpoint, strict=False)
+                model.load_state_dict(checkpoint, strict=verify_action_model)
+                if verify_action_model:
+                    expert = model.action_model.state_dict()
+                    if not expert:
+                        raise ValueError("Empty action_model in post-training model")
+                    for name, tensor in expert.items():
+                        if not torch.equal(tensor.cpu(), checkpoint[f"action_model.{name}"]):
+                            raise ValueError(f"Pretrained action_model.{name} differs after loading")
+                    if _dist_rank() == 0:
+                        print(f"Verified {len(expert)} action_model tensors from {checkpoint_path}", flush=True)
                 if _dist_rank() == 0:
                     print("✅ loaded <full_model> model parameters")
                 loaded_modules = ["<full_model>"]

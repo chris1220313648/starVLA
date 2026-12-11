@@ -823,7 +823,7 @@ def fingerprint(settings):
     return hashlib.sha256((INDEX_VERSION + json.dumps(stable, sort_keys=True)).encode()).hexdigest()
 
 
-def _action_targets(state, action, valid, arms, representation, horizon):
+def action_targets(state, action, valid, arms, representation, horizon):
     """Every valid action target the sampler can emit for one episode."""
     if representation == 'abs':
         return action[valid]
@@ -842,7 +842,7 @@ def _subset_stats(meta, lowdim_dir, max_episodes, count, seed, representation, h
     for e in sorted(chosen):
         ep = subset.episodes.iloc[e]
         state, action, valid, present = subset.window_vectors(e, ep, 0, int(ep['length']))
-        targets = _action_targets(state, action, valid, meta['arms'], representation, horizon)
+        targets = action_targets(state, action, valid, meta['arms'], representation, horizon)
         for key, value in (('state', state), ('action', targets)):
             moments.append((key, present, value.min(0), value.max(0), value.sum(0), np.square(value).sum(0), len(value)))
             values[key].append(value)

@@ -102,7 +102,8 @@ class PI05PrefixExpert(baseframework):
     def _attend(self, q, k, v, valid_keys, *, causal=False):
         if isinstance(valid_keys, FlashMaskLayout):
             return valid_keys.attend(q, k, v, causal=causal)
-        if self.vlm_attention_mode == 'causal' and self.attn_implementation == 'flash_attention_2':
+        if (self.vlm_attention_mode == 'causal' and self.attn_implementation == 'flash_attention_2'
+                and valid_keys.ndim != 4):
             # Actions use unequal Q/KV lengths. Their queries are the final,
             # unpadded suffix; masked CoT keys are removed by varlen packing.
             if valid_keys.ndim != 2:
@@ -146,6 +147,8 @@ class PI05PrefixExpert(baseframework):
         k, v = torch.cat((prefix_k.to(k.dtype), k), dim=2), torch.cat((prefix_v.to(v.dtype), v), dim=2)
         if isinstance(mask, JointFlashMasks):
             valid = mask.action
+        elif mask.ndim == 4:
+            valid = mask  # Explicit per-query visibility, including the suffix keys.
         else:
             action_mask = torch.ones(suffix.shape[:2], dtype=torch.bool, device=mask.device)
             valid = torch.cat((mask, action_mask), dim=1)
@@ -176,7 +179,6 @@ class PI05PrefixExpert(baseframework):
         return result
 
 
-@FRAMEWORK_REGISTRY.register('GroundingPIPI05')
 class GroundingPIPI05(PI05PrefixExpert):
     def __init__(self, config=None, **kwargs):
         super().__init__()
@@ -241,6 +243,9 @@ class GroundingPIPI05(PI05PrefixExpert):
                 raise ValueError("FAST vocabulary size must match action_vocab_size")
         elif not self.cot_loss_weight:
             self.qwen_vl_interface.model.lm_head = nn.Identity()
+        self._watch_parameters(self._init_action_model(cfg))
+
+    def _init_action_model(self, cfg):
         self._init_action_expert(cfg, kv_only_final_layer=not (self.knowledge_insulation or self.cot_loss_weight))
         watched = {'backbone': self.language_model.layers[0].self_attn.k_proj.weight,
                    'expert': self.action_model.layers[0].self_attn.q_proj.weight,
@@ -250,7 +255,7 @@ class GroundingPIPI05(PI05PrefixExpert):
             watched['state'] = self.action_model.state_encoder[0].weight
         if self.knowledge_insulation:
             watched['lm_head'] = self.qwen_vl_interface.model.lm_head.weight
-        self._watch_parameters(watched)
+        return watched
 
     def _prefix_prompts(self, examples):
         prompts = ([groundingpi_action_prompt(e["lang"]) for e in examples]
@@ -510,3 +515,11 @@ class GroundingPIPI05(PI05PrefixExpert):
                 time = torch.full((len(examples),), 1 - step / steps, device=device, dtype=torch.float32)
                 actions = actions - self.velocity(None, mask, actions, time, cache=cache, state=state).float() / steps
         return {'normalized_actions': actions.float().cpu().numpy()}
+
+
+@FRAMEWORK_REGISTRY.register('GroundingPIPI05')
+def build_groundingpi_pi05(config):
+    if config.framework.get('action_model', {}).get('ode_field'):
+        from ._pim_ode import PimODEPolicy
+        return PimODEPolicy(config)
+    return GroundingPIPI05(config)

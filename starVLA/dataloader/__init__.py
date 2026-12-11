@@ -1,9 +1,10 @@
 import json
 import os
+import math
 from functools import partial
 from accelerate.logging import get_logger
 import numpy as np
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, RandomSampler
 import numpy as np
 import torch.distributed as dist
 from pathlib import Path
@@ -78,7 +79,11 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
             from starVLA.model.modules.vlm.GroundingPI import collate_pim_multiview
 
             standard_pim = (
-                dataset_py == "v00_eef_lerobot" and cfg.framework.name in ("GroundingPIPI05", "Qwen3VLPI05")
+                (dataset_py, cfg.framework.name) in (
+                    ("v00_eef_lerobot", "GroundingPIPI05"),
+                    ("v00_eef_lerobot", "Qwen3VLPI05"),
+                    ("robotwin_eef_lerobot", "GroundingPIPI05"),
+                )
                 and vla_dataset_cfg.get("image_input_mode") == "multi_view"
                 and not vla_dataset_cfg.get("history_frames", 0)
                 and cfg.framework.action_model.get("state_representation") == "continuous_expert_token"
@@ -99,6 +104,11 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
             "pin_memory": bool(vla_dataset_cfg.get("pin_memory", True)),
             "shuffle": dataset_py in ("robotwin_eef", "robotwin_eef_lerobot", "robodojo_eef_lerobot"),
         }
+        epoch_multiple = vla_dataset_cfg.get("pad_epoch_to_batch_size", 0)
+        if epoch_multiple:
+            # Complete the last effective batch before advancing the epoch, including with accumulation.
+            size = math.ceil(len(vla_dataset) / epoch_multiple) * epoch_multiple
+            dataloader_kwargs.update(shuffle=False, sampler=RandomSampler(vla_dataset, num_samples=size))
         if num_workers > 0:
             dataloader_kwargs["persistent_workers"] = bool(vla_dataset_cfg.get("persistent_workers", True))
             dataloader_kwargs["prefetch_factor"] = int(vla_dataset_cfg.get("prefetch_factor", 2))
