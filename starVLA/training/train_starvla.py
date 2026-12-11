@@ -47,6 +47,7 @@ from transformers import AutoProcessor, get_scheduler
 from starVLA.dataloader import build_dataloader
 from starVLA.model.framework.base_framework import build_framework
 from starVLA.model.framework.share_tools import apply_config_compat
+from starVLA.training.pim_validation import evaluate_pim
 from starVLA.training.trainer_utils.config_tracker import AccessTrackedConfig, wrap_config
 from starVLA.training.trainer_utils.trainer_tools import TrainerUtils, build_param_lr_groups, setup_optimizer_and_scheduler, normalize_dotlist_args
 
@@ -167,10 +168,11 @@ def setup_optimizer_and_scheduler(model, cfg) -> Tuple[torch.optim.Optimizer, to
 
 
 class VLATrainer(TrainerUtils):
-    def __init__(self, cfg, model, vla_train_dataloader, optimizer, lr_scheduler, accelerator):
+    def __init__(self, cfg, model, vla_train_dataloader, optimizer, lr_scheduler, accelerator, validation_dataloader=None):
         self.config = cfg
         self.model = model
         self.vla_train_dataloader = vla_train_dataloader
+        self.validation_dataloader = validation_dataloader
         self.optimizer = optimizer
         self.lr_scheduler = lr_scheduler
         self.accelerator = accelerator
@@ -206,6 +208,9 @@ class VLATrainer(TrainerUtils):
             self.vla_train_dataloader,
         )
 
+        epoch_updates = self.config.trainer.get("updates_per_epoch")
+        if epoch_updates and len(self.vla_train_dataloader) != epoch_updates * self.accelerator.gradient_accumulation_steps:
+            raise ValueError("Sharded dataloader length disagrees with the ODE epoch schedule")
         self._init_wandb()
 
     def _calculate_total_batch_size(self):
@@ -272,6 +277,9 @@ class VLATrainer(TrainerUtils):
 
         pretrained_checkpoint = getattr(self.config.trainer, "pretrained_checkpoint", None)
         is_resume = getattr(self.config.trainer, "is_resume", False)
+        verify_expert = getattr(self.config.trainer, "verify_pretrained_action_model", False)
+        if verify_expert and (is_resume or not pretrained_checkpoint):
+            raise ValueError("Verified post-training requires pretrained_checkpoint and is_resume=false")
         self.resume_from_checkpoint = pretrained_checkpoint
 
         if is_resume:
@@ -289,7 +297,10 @@ class VLATrainer(TrainerUtils):
 
         if pretrained_checkpoint:
             reload_modules = getattr(self.config.trainer, "reload_modules", None)
-            self.model = self.load_pretrained_backbones(self.model, pretrained_checkpoint, reload_modules=reload_modules)
+            self.model = self.load_pretrained_backbones(
+                self.model, pretrained_checkpoint, reload_modules=reload_modules, verify_action_model=verify_expert,
+                verify_backbone=self.config.trainer.get("verify_pretrained_backbone", False)
+            )
             self.completed_steps = 0
             self.resume_from_checkpoint = pretrained_checkpoint
             logger.info(f"Loaded pretrained checkpoint: {pretrained_checkpoint}, steps: {self.completed_steps}")
@@ -334,7 +345,9 @@ class VLATrainer(TrainerUtils):
 
     def _log_metrics(self, metrics):
         """Record training metrics."""
-        if self.completed_steps % self.config.trainer.logging_frequency:
+        epoch_updates = self.config.trainer.get('updates_per_epoch')
+        epoch_end = epoch_updates and self.completed_steps % epoch_updates == 0
+        if self.completed_steps % self.config.trainer.logging_frequency and not epoch_end and "val/samples" not in metrics:
             return
         device = self.accelerator.device
         peak_fraction = torch.tensor(torch.cuda.max_memory_reserved(device) / torch.cuda.get_device_properties(device).total_memory,
@@ -351,7 +364,9 @@ class VLATrainer(TrainerUtils):
             for i, group in enumerate(self.optimizer.param_groups):
                 group_name = group.get("name", str(i))
                 metrics[f"learning_rate/{group_name}"] = last_lrs[i] if i < len(last_lrs) else last_lrs[-1]
-            metrics["epoch"] = round(self.completed_steps / len(self.vla_train_dataloader), 2)
+            metrics["epoch"] = round(self.completed_steps / (epoch_updates or len(self.vla_train_dataloader)), 2)
+            if epoch_updates:
+                metrics["samples_per_second"] = self.total_batch_size / metrics["timing/optimizer_step"]
             with open(Path(self.config.output_dir) / "metrics.jsonl", "a") as handle:
                 handle.write(json.dumps({"step": self.completed_steps, **metrics}) + "\n")
             if getattr(self, "_wandb_enabled", False):
@@ -438,7 +453,7 @@ class VLATrainer(TrainerUtils):
                     self._save_checkpoint()
                     raise RuntimeError('Action decoder collapsed in two consecutive health checks; stopping')
 
-            step_metrics['timing/optimizer_step'] = time.perf_counter() - optimizer_started
+            step_metrics['timing/optimizer_step'] = time.perf_counter() - optimizer_started - step_metrics.get("timing/validation", 0)
             step_metrics["timing/data"] = t_end_data - t_start_data
             step_metrics["timing/model"] = t_end_model - t_start_model
             self._log_metrics(step_metrics)
@@ -458,8 +473,17 @@ class VLATrainer(TrainerUtils):
 
         self._finalize_training()
 
-    def eval_action_model(self, step_metrics: dict = None) -> float:
-        """Run simple action-eval on current batch and attach score to metrics."""
+    def eval_action_model(self, step_metrics: dict) -> dict:
+        if self.validation_dataloader is not None:
+            started = time.perf_counter()
+            metrics = evaluate_pim(
+                _unwrap_model(self.accelerator, self.model), self.validation_dataloader,
+                self.accelerator.device, self.config.datasets.vla_data.get("seed", 42),
+            )
+            step_metrics.update(metrics)
+            step_metrics["timing/validation"] = time.perf_counter() - started
+            return step_metrics
+
         examples = self._get_next_batch()
         actions = [example["action"] for example in examples]
         output_dict = _unwrap_model(self.accelerator, self.model).predict_action(
@@ -572,10 +596,19 @@ def main(cfg, *, dedicated_process=False) -> None:
     configure_gradient_accumulation(cfg, accelerator)
 
     output_dir = setup_directories(cfg=cfg)
-    if cfg.framework.get("knowledge_insulation", False):
+    if cfg.framework.get("knowledge_insulation", False) or cfg.framework.get("action_model", {}).get("ode_field"):
         set_seed(cfg.seed)
     vla = build_framework(cfg)
     vla_train_dataloader = prepare_data(cfg=cfg, accelerator=accelerator, output_dir=output_dir)
+    validation_dataloader = None
+    data = cfg.datasets.vla_data
+    if data.dataset_py == "v00_eef_lerobot" and data.get("validation_fraction", 0) > 0:
+        interval = cfg.trainer.get("eval_interval")
+        if type(interval) is not int or interval < 1:
+            raise ValueError("Held-out PIM validation requires trainer.eval_interval to be a positive integer")
+        from starVLA.dataloader import build_pim_validation_dataloader
+
+        validation_dataloader = build_pim_validation_dataloader(cfg, vla_train_dataloader, output_dir, accelerator)
     optimizer, lr_scheduler = setup_optimizer_and_scheduler(model=vla, cfg=cfg)
 
     trainer = VLATrainer(
@@ -585,6 +618,7 @@ def main(cfg, *, dedicated_process=False) -> None:
         optimizer=optimizer,
         lr_scheduler=lr_scheduler,
         accelerator=accelerator,
+        validation_dataloader=validation_dataloader,
     )
 
     trainer.prepare_training()

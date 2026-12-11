@@ -190,6 +190,11 @@ class PolicyServerWrapper:
                     f"Pass one of {self._available_unnorm_keys}."
                 )
         proc = self._get_processor(effective_key)
+        raw_examples = examples
+        if self._model_cfg.get('framework', {}).get('action_model', {}).get('ode_field'):
+            from examples.simBenchmarks.Robotwin.robotwin_eef import pim_ode_start
+            examples = [e if 'ode_start' in e else dict(e, ode_start=pim_ode_start(
+                e['state'], e['state'], proc.stats['action'])) for e in examples]
 
         if self._model_cfg.get('datasets', {}).get('vla_data', {}).get('normalize_state_on_server', False):
             examples = [dict(example, state=proc.apply_state(example['state'])) for example in examples]
@@ -198,7 +203,9 @@ class PolicyServerWrapper:
         normalized = np.asarray(out["normalized_actions"])  # (B, T, D)
 
         unnorm = np.stack(
-            [proc.unapply_actions(normalized[b]) for b in range(normalized.shape[0])],
+            [proc.unapply_actions(actions, anchor=example['state']) if getattr(proc, 'chunk_relative', False)
+             else proc.unapply_actions(actions)
+             for actions, example in zip(normalized, raw_examples, strict=True)],
             axis=0,
         )
         return {"actions": unnorm}

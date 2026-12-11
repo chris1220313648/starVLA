@@ -142,6 +142,38 @@ def test_saved_stats_are_used_by_serving(data,monkeypatch):
     with pytest.raises(ValueError):processor.apply_state(np.zeros(14))
 
 
+def test_pim_chunk_restores_both_arms_from_raw_anchor(monkeypatch):
+    from examples.simBenchmarks.Robotwin.robotwin_eef import EEFNormProcessor
+    from starVLA.dataloader import v00_eef_lerobot as pim
+    from starVLA.model.framework import share_tools
+
+    stats = dict(min=[-4.] * 20, max=[4.] * 20, q01=[-.9] * 20, q99=[.9] * 20)
+    pose_dims = [d for d in range(20) if d not in (9, 19)]
+    action_stats = pim.norm_bounds(stats, pose_dims)
+    config = {'datasets': {'vla_data': {'action_representation': 'state_rel_so3'}}}
+    saved = {'robotwin_eef': {'action_representation': 'state_rel_so3',
+                             'action': action_stats, 'state': pim.norm_bounds(stats, [])}}
+    monkeypatch.setattr(share_tools, 'read_mode_config', lambda path: (config, saved))
+    processor = EEFNormProcessor('unused')
+    anchor = np.zeros(20)
+    targets = np.zeros((2, 20))
+    for arm, sign in ((0, 1), (10, -1)):
+        xyz = slice(arm, arm + 3)
+        rot = slice(arm + 3, arm + 9)
+        base = Rotation.from_euler('xy', [.7, -.3]).as_matrix()
+        rotations = Rotation.from_euler('z', [[.2 * sign], [.5 * sign]]).as_matrix() @ base
+        anchor[xyz], anchor[rot] = [1., 2., 3.], pim.matrix_to_rot6d(base)
+        targets[:, xyz] = anchor[xyz] + sign * np.array([[1.2, 0, 0], [.4, .3, 0]])
+        targets[:, rot] = pim.matrix_to_rot6d(rotations)
+        targets[:, arm + 9] = [.25, .75]
+    relative = pim.abs_to_state_rel_so3(targets, anchor, pim.ARMS)
+    normalized = pim.normalize(relative, action_stats)
+    assert 1 < normalized[0, 0] < 2
+    np.testing.assert_allclose(processor.unapply_actions(normalized, anchor=anchor[None]), targets, atol=1e-6)
+    with pytest.raises(ValueError, match='raw state'):
+        processor.unapply_actions(normalized)
+
+
 def test_color_jitter_order_and_eval_bypass(data, monkeypatch):
     from PIL import ImageEnhance
     from examples.simBenchmarks.Robotwin.train_files import robotwin_eef_dataset as module
