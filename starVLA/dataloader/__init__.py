@@ -8,6 +8,7 @@ from torch.utils.data import DataLoader, RandomSampler
 import numpy as np
 import torch.distributed as dist
 from pathlib import Path
+from starVLA.dataloader.pim_validation import build_pim_validation_dataloader
 from starVLA.dataloader.vlm_datasets import make_vlm_dataloader
 
 logger = get_logger(__name__)

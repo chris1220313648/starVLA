@@ -47,6 +47,7 @@ from transformers import AutoProcessor, get_scheduler
 from starVLA.dataloader import build_dataloader
 from starVLA.model.framework.base_framework import build_framework
 from starVLA.model.framework.share_tools import apply_config_compat
+from starVLA.training.pim_validation import evaluate_pim
 from starVLA.training.trainer_utils.config_tracker import AccessTrackedConfig, wrap_config
 from starVLA.training.trainer_utils.trainer_tools import TrainerUtils, build_param_lr_groups, setup_optimizer_and_scheduler, normalize_dotlist_args
 
@@ -167,10 +168,11 @@ def setup_optimizer_and_scheduler(model, cfg) -> Tuple[torch.optim.Optimizer, to
 
 
 class VLATrainer(TrainerUtils):
-    def __init__(self, cfg, model, vla_train_dataloader, optimizer, lr_scheduler, accelerator):
+    def __init__(self, cfg, model, vla_train_dataloader, optimizer, lr_scheduler, accelerator, validation_dataloader=None):
         self.config = cfg
         self.model = model
         self.vla_train_dataloader = vla_train_dataloader
+        self.validation_dataloader = validation_dataloader
         self.optimizer = optimizer
         self.lr_scheduler = lr_scheduler
         self.accelerator = accelerator
@@ -345,7 +347,7 @@ class VLATrainer(TrainerUtils):
         """Record training metrics."""
         epoch_updates = self.config.trainer.get('updates_per_epoch')
         epoch_end = epoch_updates and self.completed_steps % epoch_updates == 0
-        if self.completed_steps % self.config.trainer.logging_frequency and not epoch_end:
+        if self.completed_steps % self.config.trainer.logging_frequency and not epoch_end and "val/samples" not in metrics:
             return
         device = self.accelerator.device
         peak_fraction = torch.tensor(torch.cuda.max_memory_reserved(device) / torch.cuda.get_device_properties(device).total_memory,
@@ -451,7 +453,7 @@ class VLATrainer(TrainerUtils):
                     self._save_checkpoint()
                     raise RuntimeError('Action decoder collapsed in two consecutive health checks; stopping')
 
-            step_metrics['timing/optimizer_step'] = time.perf_counter() - optimizer_started
+            step_metrics['timing/optimizer_step'] = time.perf_counter() - optimizer_started - step_metrics.get("timing/validation", 0)
             step_metrics["timing/data"] = t_end_data - t_start_data
             step_metrics["timing/model"] = t_end_model - t_start_model
             self._log_metrics(step_metrics)
@@ -471,8 +473,17 @@ class VLATrainer(TrainerUtils):
 
         self._finalize_training()
 
-    def eval_action_model(self, step_metrics: dict = None) -> float:
-        """Run simple action-eval on current batch and attach score to metrics."""
+    def eval_action_model(self, step_metrics: dict) -> dict:
+        if self.validation_dataloader is not None:
+            started = time.perf_counter()
+            metrics = evaluate_pim(
+                _unwrap_model(self.accelerator, self.model), self.validation_dataloader,
+                self.accelerator.device, self.config.datasets.vla_data.get("seed", 42),
+            )
+            step_metrics.update(metrics)
+            step_metrics["timing/validation"] = time.perf_counter() - started
+            return step_metrics
+
         examples = self._get_next_batch()
         actions = [example["action"] for example in examples]
         output_dict = _unwrap_model(self.accelerator, self.model).predict_action(
@@ -589,6 +600,15 @@ def main(cfg, *, dedicated_process=False) -> None:
         set_seed(cfg.seed)
     vla = build_framework(cfg)
     vla_train_dataloader = prepare_data(cfg=cfg, accelerator=accelerator, output_dir=output_dir)
+    validation_dataloader = None
+    data = cfg.datasets.vla_data
+    if data.dataset_py == "v00_eef_lerobot" and data.get("validation_fraction", 0) > 0:
+        interval = cfg.trainer.get("eval_interval")
+        if type(interval) is not int or interval < 1:
+            raise ValueError("Held-out PIM validation requires trainer.eval_interval to be a positive integer")
+        from starVLA.dataloader import build_pim_validation_dataloader
+
+        validation_dataloader = build_pim_validation_dataloader(cfg, vla_train_dataloader, output_dir, accelerator)
     optimizer, lr_scheduler = setup_optimizer_and_scheduler(model=vla, cfg=cfg)
 
     trainer = VLATrainer(
@@ -598,6 +618,7 @@ def main(cfg, *, dedicated_process=False) -> None:
         optimizer=optimizer,
         lr_scheduler=lr_scheduler,
         accelerator=accelerator,
+        validation_dataloader=validation_dataloader,
     )
 
     trainer.prepare_training()

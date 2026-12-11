@@ -78,7 +78,9 @@ datasets:
       #   path: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/abc-130k_v0_0
       #   weight: 1.0
     # Full data: no subset or episode limits.
-    # Statistics are estimated from stats_episodes_per_subset random episodes of every sub-dataset.
+    # Hold out whole episodes before sampling training frames or estimating normalization statistics.
+    validation_fraction: 0.01
+    seed: ${seed}
     max_subsets_per_source: null
     max_episodes_per_subset: null
     stats_episodes_per_subset: 8
@@ -86,7 +88,7 @@ datasets:
     # abs: absolute poses. state_rel_so3: xyz_k - xyz_t and R_k @ R_t^T (rot6d) relative to the
     # current state t for every chunk step; grippers stay absolute.
     action_representation: state_rel_so3
-    samples_per_epoch: null  # null = total frames
+    samples_per_epoch: null  # null = training frames
     per_device_batch_size: 64
     # multi_view: one image per available view (head, left wrist, right wrist); missing views are
     # left out. image_label_format is placed right before each image (Qwen add_vision_id style,
@@ -108,7 +110,9 @@ trainer:
   num_warmup_steps: 500
   health_check_interval: 100
   save_interval: 5000
-  eval_interval: 1000000000
+  # metrics.jsonl records val/flow_loss and val/action_mse for the rows in validation_samples.json.
+  eval_interval: 5000  # optimizer steps between evaluations on the same held-out samples
+  eval_num_samples: 4096  # global count across all ranks
   learning_rate:
     base: 5.0e-05
     qwen_vl_interface: 5.0e-05

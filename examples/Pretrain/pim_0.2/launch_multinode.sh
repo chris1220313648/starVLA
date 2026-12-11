@@ -104,7 +104,7 @@ if (( rank == 0 )); then
     mkdir -p "$run_root"
     mkdir "$output"
     cp "$script" "$output/"
-    data_step plan
+    data_step plan "$@"
 else
     wait_for "$work/plan.json"
 fi
