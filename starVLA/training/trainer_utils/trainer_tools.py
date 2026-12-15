@@ -1,10 +1,7 @@
-"""
-metrics.py
+"""Shared training configuration, metrics, and model utilities."""
 
-Utility classes defining a Metrics container and multiple Trackers to enable model/stage-specific logging to various
-endpoints (e.g., JSONL local logs, Weights & Biases).
-"""
-
+import os
+from pathlib import Path
 from typing import Tuple
 import re
 import json
@@ -14,18 +11,15 @@ import torch.distributed as dist
 from transformers import get_scheduler
 
 from accelerate.logging import get_logger
+from omegaconf import OmegaConf
+
+from starVLA.training.trainer_utils.config_tracker import AccessTrackedConfig
 
 logger = get_logger(__name__)
 
 
 def _dist_rank() -> int:
     return dist.get_rank() if dist.is_initialized() else 0
-
-
-# === Define Tracker Interface ===
-#
-
-# utils/cli_parser.py
 
 
 def normalize_dotlist_args(args):
@@ -55,35 +49,28 @@ def normalize_dotlist_args(args):
 
 
 def setup_optimizer_and_scheduler(model, cfg) -> Tuple[torch.optim.Optimizer, torch.optim.lr_scheduler._LRScheduler]:
-    """Build AdamW optimizer + LR scheduler from cfg.trainer.
-
-    Supports:
-    - Per-module learning rates via cfg.trainer.learning_rate
-    - cosine_with_min_lr (or any transformers scheduler) via cfg.trainer.lr_scheduler_type
-    """
-    param_groups = build_param_lr_groups(model=model, cfg=cfg)
-    fused_available = torch.cuda.is_available()
+    """Build AdamW with per-module rates and the configured Transformers scheduler."""
+    trainer = cfg.trainer
+    optim = trainer.optimizer
     optimizer = torch.optim.AdamW(
-        param_groups,
-        lr=cfg.trainer.learning_rate.base,
-        betas=tuple(cfg.trainer.optimizer.betas),
-        weight_decay=cfg.trainer.optimizer.weight_decay,
-        eps=cfg.trainer.optimizer.eps,
-        fused=fused_available,
+        build_param_lr_groups(model, cfg),
+        lr=trainer.learning_rate.base,
+        betas=tuple(optim.betas),
+        weight_decay=optim.weight_decay,
+        eps=optim.eps,
+        fused=torch.cuda.is_available(),
     )
 
     if dist.is_initialized() and dist.get_rank() == 0:
         for group in optimizer.param_groups:
             logger.info(f"LR Group {group['name']}: lr={group['lr']}, num_params={len(group['params'])}")
 
-    # Strip keys unknown to transformers' get_scheduler before passing kwargs.
-    sched_kwargs = cfg.trainer.scheduler_specific_kwargs
     lr_scheduler = get_scheduler(
-        name=cfg.trainer.lr_scheduler_type,
+        name=trainer.lr_scheduler_type,
         optimizer=optimizer,
-        num_warmup_steps=cfg.trainer.num_warmup_steps,
-        num_training_steps=cfg.trainer.max_train_steps,
-        scheduler_specific_kwargs=sched_kwargs,
+        num_warmup_steps=trainer.num_warmup_steps,
+        num_training_steps=trainer.max_train_steps,
+        scheduler_specific_kwargs=trainer.scheduler_specific_kwargs,
     )
 
     return optimizer, lr_scheduler
@@ -148,9 +135,6 @@ def build_param_lr_groups(model, cfg):
     return param_groups
 
 
-import torch.distributed as dist
-
-
 def only_main_process(func):
     """
     decorator: only run in main process (rank=0)
@@ -184,10 +168,37 @@ def resize_images(images, target_size=(224, 224)):
         raise ValueError("Unsupported image type or structure.")
 
 
-import torch.distributed as dist
-
-
 class TrainerUtils:
+    @property
+    def total_batch_size(self):
+        return self.micro_batch_size * self.accelerator.num_processes * self.accelerator.gradient_accumulation_steps
+
+    def _save_initial_configs(self):
+        """Save the full config and the accessed keys before checkpoint or distributed setup."""
+        if not self.accelerator.is_main_process:
+            return
+        output = Path(self.config.output_dir)
+        OmegaConf.save(self.config, output / "config.full.yaml", resolve=True)
+        if isinstance(self.config, AccessTrackedConfig):
+            self.config.save_accessed_config(output / "config.yaml", use_original_values=False)
+        logger.info(f"Saved initial configuration to {output}")
+
+    def _log_training_config(self):
+        if self.accelerator.is_main_process:
+            logger.info("***** Training Configuration *****")
+            logger.info(f"  Total optimization steps = {self.config.trainer.max_train_steps}")
+            logger.info(f"  Per device batch size = {self.micro_batch_size}")
+            logger.info(f"  Gradient accumulation steps = {self.accelerator.gradient_accumulation_steps}")
+            logger.info(f"  Total batch size = {self.total_batch_size}")
+
+    def _write_metrics(self, metrics, dataloader):
+        for i, group in enumerate(self.optimizer.param_groups):
+            metrics[f"learning_rate/{group.get('name', i)}"] = group["lr"]
+        if hasattr(dataloader, "__len__") and (length := len(dataloader)):
+            metrics["epoch"] = round(self.completed_steps / length, 2)
+        self.experiment_logger.log(metrics, step=self.completed_steps)
+        logger.info(f"Step {self.completed_steps}, Metrics: {metrics}")
+
     @staticmethod
     def freeze_backbones(model, freeze_modules=""):
         """
@@ -537,8 +548,6 @@ class TrainerUtils:
         latest_checkpoint_path = os.path.join(checkpoint_dir, latest_checkpoint)
         self.accelerator.print(f"Latest checkpoint found: {latest_checkpoint_path}")
         return latest_checkpoint_path, completed_steps
-
-import os
 
 
 def is_main_process():

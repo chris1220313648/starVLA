@@ -18,7 +18,6 @@ import os
 import time
 from datetime import timedelta
 from pathlib import Path
-from typing import Tuple
 
 # Third-Party Libraries
 import numpy as np
@@ -34,21 +33,21 @@ try:
 except ImportError:
     pass
 
-import wandb
 from accelerate import Accelerator, DeepSpeedPlugin
 from accelerate.logging import get_logger
 from accelerate.utils import DistributedType, InitProcessGroupKwargs, set_seed
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-from transformers import AutoProcessor, get_scheduler
+from transformers import AutoProcessor
 
 # Local Modules
 from starVLA.dataloader import build_dataloader
 from starVLA.model.framework.base_framework import build_framework
 from starVLA.model.framework.share_tools import apply_config_compat
 from starVLA.training.trainer_utils.config_tracker import AccessTrackedConfig, wrap_config
-from starVLA.training.trainer_utils.trainer_tools import TrainerUtils, build_param_lr_groups, setup_optimizer_and_scheduler, normalize_dotlist_args
+from starVLA.training.trainer_utils.experiment_logger import ExperimentLogger
+from starVLA.training.trainer_utils.trainer_tools import TrainerUtils, normalize_dotlist_args, setup_optimizer_and_scheduler
 
 deepspeed_plugin = None if os.environ.get("STARVLA_DISABLE_DEEPSPEED") == "1" else DeepSpeedPlugin()
 # Cold first batches can take minutes. DeepSpeed's ZeRO subgroups use the module
@@ -137,35 +136,6 @@ def prepare_data(cfg, accelerator, output_dir) -> DataLoader:
     return vla_train_dataloader
 
 
-def setup_optimizer_and_scheduler(model, cfg) -> Tuple[torch.optim.Optimizer, torch.optim.lr_scheduler._LRScheduler]:
-    """Set optimizer and scheduler."""
-    param_groups = build_param_lr_groups(model=model, cfg=cfg)
-    optimizer = torch.optim.AdamW(
-        param_groups,
-        lr=cfg.trainer.learning_rate.base,
-        betas=tuple(cfg.trainer.optimizer.betas),
-        weight_decay=cfg.trainer.optimizer.weight_decay,
-        eps=cfg.trainer.optimizer.eps,
-        fused=True,
-    )
-
-    if dist.is_initialized() and dist.get_rank() == 0:
-        for group in optimizer.param_groups:
-            logger.info(f"LR Group {group['name']}: lr={group['lr']}, num_params={len(group['params'])}")
-
-    # Strip keys unknown to transformers' get_scheduler before passing kwargs.
-    sched_kwargs = {k: v for k, v in cfg.trainer.scheduler_specific_kwargs.items()}
-    lr_scheduler = get_scheduler(
-        name=cfg.trainer.lr_scheduler_type,
-        optimizer=optimizer,
-        num_warmup_steps=cfg.trainer.num_warmup_steps,
-        num_training_steps=cfg.trainer.max_train_steps,
-        scheduler_specific_kwargs=sched_kwargs,
-    )
-
-    return optimizer, lr_scheduler
-
-
 class VLATrainer(TrainerUtils):
     def __init__(self, cfg, model, vla_train_dataloader, optimizer, lr_scheduler, accelerator):
         self.config = cfg
@@ -176,7 +146,7 @@ class VLATrainer(TrainerUtils):
         self.accelerator = accelerator
 
         self.completed_steps = 0
-        self.total_batch_size = self._calculate_total_batch_size()
+        self.micro_batch_size = vla_train_dataloader.batch_size
 
     def prepare_training(self):
         rank = dist.get_rank() if dist.is_initialized() else 0
@@ -206,64 +176,8 @@ class VLATrainer(TrainerUtils):
             self.vla_train_dataloader,
         )
 
-        self._init_wandb()
-
-    def _calculate_total_batch_size(self):
-        """Calculate global batch size."""
-        return (
-            self.config.datasets.vla_data.per_device_batch_size
-            * self.accelerator.num_processes
-            * self.accelerator.gradient_accumulation_steps
-        )
-
-    def _init_wandb(self):
-        """Initialize Weights & Biases (best-effort; must not block training)."""
-        self._wandb_enabled = False
-        if os.environ.get("WANDB_MODE") == "disabled" or os.environ.get("WANDB_DISABLED", "").lower() in {
-            "1",
-            "true",
-            "yes",
-        }:
-            _training_barrier(self.accelerator)
-            return
-        if self.accelerator.is_main_process:
-            try:
-                wandb.init(
-                    name=self.config.run_id,
-                    dir=os.path.join(self.config.output_dir, "wandb"),
-                    project=self.config.wandb_project,
-                    entity=self.config.wandb_entity,
-                    group="vla-train",
-                )
-                self._wandb_enabled = True
-            except Exception as exc:
-                logger.warning(f"W&B init failed; continuing without W&B: {exc}")
-                self._wandb_enabled = False
-        # Rendezvous after rank-0 W&B init. Otherwise a slow or failing init on
-        # rank 0 lets the other ranks reach the first collective alone and
-        # eventually hit an NCCL watchdog timeout.
+        self.experiment_logger = ExperimentLogger(self.config, self.accelerator)
         _training_barrier(self.accelerator)
-
-    def _save_initial_configs(self):
-        """Save full config and training script at the very start of training."""
-        if not self.accelerator.is_main_process:
-            return
-
-        output_dir = Path(self.config.output_dir)
-
-        # 1. Save config.full.yaml — the complete merged config (all parameters)
-        if isinstance(self.config, AccessTrackedConfig):
-            full_cfg = self.config.unwrap()
-        else:
-            full_cfg = self.config
-        full_yaml_path = output_dir / "config.full.yaml"
-        OmegaConf.save(full_cfg, full_yaml_path, resolve=True)
-        logger.info(f"📝 Full config saved at {full_yaml_path}")
-
-        # 2. Save config.yaml — accessed-only snapshot (will be updated at checkpoints)
-        if isinstance(self.config, AccessTrackedConfig):
-            self.config.save_accessed_config(output_dir / "config.yaml", use_original_values=False)
-            logger.info(f"📊 Accessed config snapshot saved at {output_dir / 'config.yaml'}")
 
     def _init_checkpointing(self):
         """Initialize checkpoint directory and handle checkpoint loading."""
@@ -347,20 +261,7 @@ class VLATrainer(TrainerUtils):
             engine_step = getattr(self.model, "global_steps", None)
             if engine_step is not None:
                 metrics["optimizer_step"] = int(engine_step)
-            last_lrs = self.lr_scheduler.get_last_lr()
-            for i, group in enumerate(self.optimizer.param_groups):
-                group_name = group.get("name", str(i))
-                metrics[f"learning_rate/{group_name}"] = last_lrs[i] if i < len(last_lrs) else last_lrs[-1]
-            metrics["epoch"] = round(self.completed_steps / len(self.vla_train_dataloader), 2)
-            with open(Path(self.config.output_dir) / "metrics.jsonl", "a") as handle:
-                handle.write(json.dumps({"step": self.completed_steps, **metrics}) + "\n")
-            if getattr(self, "_wandb_enabled", False):
-                try:
-                    wandb.log(metrics, step=self.completed_steps)
-                except Exception as exc:
-                    self._wandb_enabled = False
-                    logger.warning(f"W&B log failed; disabling W&B: {exc}")
-            logger.info(f"Step {self.completed_steps}, Loss: {metrics})")
+            self._write_metrics(metrics, self.vla_train_dataloader)
 
     def _create_data_iterators(self):
         """Create data iterators."""
@@ -409,9 +310,8 @@ class VLATrainer(TrainerUtils):
             if not self.accelerator.sync_gradients:
                 continue
 
-            if self.accelerator.sync_gradients:
-                progress_bar.update(1)
-                self.completed_steps += 1
+            progress_bar.update(1)
+            self.completed_steps += 1
 
             if self.accelerator.is_local_main_process:
                 progress_bar.set_postfix(
@@ -478,15 +378,6 @@ class VLATrainer(TrainerUtils):
             _training_barrier(self.accelerator)
         return step_metrics
 
-    def _log_training_config(self):
-        """Record training config."""
-        if self.accelerator.is_main_process:
-            logger.info("***** Training Configuration *****")
-            logger.info(f"  Total optimization steps = {self.config.trainer.max_train_steps}")
-            logger.info(f"  Per device batch size = {self.config.datasets.vla_data.per_device_batch_size}")
-            logger.info(f"  Gradient accumulation steps = {self.accelerator.gradient_accumulation_steps}")
-            logger.info(f"  Total batch size = {self.total_batch_size}")
-
     def _train_step(self, batch_vla, batch_vlm=None):
         """Execute single training step."""
         with self.accelerator.accumulate(self.model):
@@ -537,12 +428,6 @@ class VLATrainer(TrainerUtils):
             _save_weights(_get_state_dict(self.accelerator, self.model), final_checkpoint + os.sep, save_format)
             logger.info(f"Training complete. Final model saved at {final_checkpoint}")
 
-        if self.accelerator.is_main_process and getattr(self, "_wandb_enabled", False):
-            try:
-                wandb.finish()
-            except Exception:
-                pass
-
         _training_barrier(self.accelerator)
 
 
@@ -589,7 +474,10 @@ def main(cfg, *, dedicated_process=False) -> None:
 
     trainer.prepare_training()
     gc_warmup = int(cfg.trainer.get("gc_freeze_after_steps", 0)) if dedicated_process else 0
-    trainer.train(gc_freeze_after_steps=gc_warmup)
+    try:
+        trainer.train(gc_freeze_after_steps=gc_warmup)
+    finally:
+        trainer.experiment_logger.finish()
 
     logger.info("... and that's all, folks!")
     if dist.is_initialized():

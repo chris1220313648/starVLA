@@ -15,25 +15,24 @@ import argparse
 import json
 import os
 from pathlib import Path
-from typing import Tuple
 
 # Third-Party Libraries
 import torch
 import torch.distributed as dist
-import wandb
 from accelerate import Accelerator, DeepSpeedPlugin
 from accelerate.logging import get_logger
 from accelerate.utils import set_seed
 from omegaconf import OmegaConf
 from torch.utils.data import DataLoader
 from tqdm import tqdm
-from transformers import AutoProcessor, get_scheduler
+from transformers import AutoProcessor
 
 # Local Modules
 from starVLA.dataloader import build_dataloader
 from starVLA.model.framework.base_framework import build_framework
 from starVLA.training.trainer_utils.config_tracker import AccessTrackedConfig, wrap_config
-from starVLA.training.trainer_utils.trainer_tools import TrainerUtils, build_param_lr_groups, setup_optimizer_and_scheduler, normalize_dotlist_args
+from starVLA.training.trainer_utils.experiment_logger import ExperimentLogger
+from starVLA.training.trainer_utils.trainer_tools import TrainerUtils, normalize_dotlist_args, setup_optimizer_and_scheduler
 
 deepspeed_plugin = DeepSpeedPlugin()
 accelerator = Accelerator(deepspeed_plugin=deepspeed_plugin)
@@ -83,7 +82,7 @@ class VLAMTrainer(TrainerUtils):
         self.accelerator = accelerator
 
         self.completed_steps = 0
-        self.total_batch_size = self._calculate_total_batch_size()
+        self.micro_batch_size = vlm_train_dataloader.batch_size
 
     def prepare_training(self):
         rank = dist.get_rank() if dist.is_initialized() else 0
@@ -112,45 +111,8 @@ class VLAMTrainer(TrainerUtils):
             self.vlm_train_dataloader,
         )
 
-        self._init_wandb()
         self._init_checkpointing()
-
-    def _save_initial_configs(self):
-        """Save full config and training script at the very start of training."""
-        if not self.accelerator.is_main_process:
-            return
-
-        output_dir = Path(self.config.output_dir)
-
-        # 1. Save config.full.yaml — the complete merged config (all parameters)
-        if isinstance(self.config, AccessTrackedConfig):
-            full_cfg = self.config.unwrap()
-        else:
-            full_cfg = self.config
-        full_yaml_path = output_dir / "config.full.yaml"
-        OmegaConf.save(full_cfg, full_yaml_path, resolve=True)
-        logger.info(f"\U0001f4dd Full config saved at {full_yaml_path}")
-
-        # 2. Save config.yaml — accessed-only snapshot (will be updated at checkpoints)
-        if isinstance(self.config, AccessTrackedConfig):
-            self.config.save_accessed_config(output_dir / "config.yaml", use_original_values=False)
-            logger.info(f"\U0001f4ca Accessed config snapshot saved at {output_dir / 'config.yaml'}")
-
-    def _calculate_total_batch_size(self):
-        """Calculate global batch size."""
-        per_device_bs = getattr(self.config.datasets.vlm_data, "per_device_batch_size", 1)
-        return per_device_bs * self.accelerator.num_processes * self.accelerator.gradient_accumulation_steps
-
-    def _init_wandb(self):
-        """Initialize Weights & Biases."""
-        if self.accelerator.is_main_process:
-            wandb.init(
-                name=self.config.run_id,
-                dir=os.path.join(self.config.output_dir, "wandb"),
-                project=self.config.wandb_project,
-                entity=self.config.wandb_entity,
-                group="vla-train",
-            )
+        self.experiment_logger = ExperimentLogger(self.config, self.accelerator)
 
     def _init_checkpointing(self):
         """Initialize checkpoint directory."""
@@ -198,18 +160,8 @@ class VLAMTrainer(TrainerUtils):
 
     def _log_metrics(self, metrics):
         """Record training metrics."""
-        rank = dist.get_rank() if dist.is_initialized() else 0
-        if self.completed_steps % self.config.trainer.logging_frequency == 0 and rank == 0:
-            last_lrs = self.lr_scheduler.get_last_lr()
-            for i, group in enumerate(self.optimizer.param_groups):
-                group_name = group.get("name", str(i))
-                metrics[f"learning_rate/{group_name}"] = last_lrs[i] if i < len(last_lrs) else last_lrs[-1]
-            if hasattr(self.vlm_train_dataloader, "__len__"):
-                dataloader_length = len(self.vlm_train_dataloader)
-                if dataloader_length:
-                    metrics["epoch"] = round(self.completed_steps / dataloader_length, 2)
-            wandb.log(metrics, step=self.completed_steps)
-            logger.info(f"Step {self.completed_steps}, Metrics: {metrics}")
+        if self.accelerator.is_main_process and self.completed_steps % self.config.trainer.logging_frequency == 0:
+            self._write_metrics(metrics, self.vlm_train_dataloader)
 
     def _create_data_iterators(self):
         """Create data iterators."""
@@ -262,16 +214,6 @@ class VLAMTrainer(TrainerUtils):
         """No-op evaluation for VLM-only training."""
         return step_metrics or {}
 
-    def _log_training_config(self):
-        """Record training config."""
-        if self.accelerator.is_main_process:
-            per_device_bs = getattr(self.config.datasets.vlm_data, "per_device_batch_size", "N/A")
-            logger.info("***** Training Configuration *****")
-            logger.info(f"  Total optimization steps = {self.config.trainer.max_train_steps}")
-            logger.info(f"  Per device batch size = {per_device_bs}")
-            logger.info(f"  Gradient accumulation steps = {self.accelerator.gradient_accumulation_steps}")
-            logger.info(f"  Total batch size = {self.total_batch_size}")
-
     def _train_step(self, batch_vlm):
         """Execute single training step."""
         log_dict = {}
@@ -312,9 +254,6 @@ class VLAMTrainer(TrainerUtils):
                 raise ValueError(f"Unsupported save_format `{save_format}`. Expected `pt` or `safetensors`.")
             logger.info(f"Training complete. Final model saved at {final_checkpoint}")
 
-        if self.accelerator.is_main_process:
-            wandb.finish()
-
         self.accelerator.wait_for_everyone()
 
 
@@ -339,7 +278,10 @@ def main(cfg) -> None:
     )
 
     trainer.prepare_training()
-    trainer.train()
+    try:
+        trainer.train()
+    finally:
+        trainer.experiment_logger.finish()
 
     logger.info("... and that's all, folks!")
     if dist.is_initialized():
