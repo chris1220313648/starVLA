@@ -45,6 +45,7 @@ from transformers import AutoProcessor
 # Local Modules
 from starVLA.dataloader import build_dataloader
 from starVLA.model.framework.base_framework import build_framework
+from starVLA.model.pim_infra import configure_training_infra
 from starVLA.model.framework.share_tools import apply_config_compat
 from starVLA.training.trainer_utils.config_tracker import AccessTrackedConfig, wrap_config
 from starVLA.training.trainer_utils.batch_size import resolve_batch_size, validate_deepspeed_batch_size
@@ -471,6 +472,7 @@ def main(cfg, *, dedicated_process=False) -> None:
     output_dir = setup_directories(cfg=cfg)
     if cfg.framework.get("knowledge_insulation", False):
         set_seed(cfg.seed)
+    configure_training_infra(cfg)
     vla = build_framework(cfg)
     vla_train_dataloader = prepare_data(cfg=cfg, accelerator=accelerator, output_dir=output_dir)
     optimizer, lr_scheduler = setup_optimizer_and_scheduler(model=vla, cfg=cfg)

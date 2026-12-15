@@ -8,6 +8,8 @@ from torch.utils.checkpoint import checkpoint
 from transformers import AutoModelForCausalLM, AutoProcessor
 from transformers.feature_extraction_utils import BatchFeature
 
+from ._groundingpi_vision import install_vision_infra, normalize_rgb8
+
 
 def _vision_block_forward(block, forward, *args, **kwargs):
     if block.training and torch.is_grad_enabled():
@@ -84,7 +86,11 @@ class PimBatchPrefix:
             e["pim_prefix"] is not first or e["pim_row"] != i for i, e in enumerate(examples)
         ):
             raise ValueError("Prepared PIM batches must be passed whole and in collate order")
-        return BatchFeature(data={**first.text, **first.images}).to(device, non_blocking=True)
+        inputs = BatchFeature(data={**first.text, **first.images}).to(device, non_blocking=True)
+        pixels = inputs.get("pixel_values")
+        if pixels is not None and pixels.dtype == torch.uint8 and pixels.shape[1:] == (3, 14, 14):
+            inputs["pixel_values"] = normalize_rgb8(pixels)
+        return inputs
 
 
 def collate_pim_multiview(examples, *, processor, template):
@@ -145,6 +151,7 @@ class GroundingPIInterface(nn.Module):
             # Wrap forward only, keeping parameter names and checkpoint keys intact.
             for block in self.model.model.visual.vision_tower.encoder.blocks:
                 block.forward = partial(_vision_block_forward, block, block.forward)
+        install_vision_infra(self.model, config)
         self.action_token = "<robot_action_query>"
         name = config.framework.name
         fast_supervision = name == "GroundingPIFast" or bool(config.framework.get("knowledge_insulation", False))

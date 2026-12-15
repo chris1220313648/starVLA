@@ -81,6 +81,8 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
         if vla_dataset_cfg.get("preprocess_pim_multiview", False):
             from transformers import AutoProcessor
             from starVLA.model.modules.vlm.GroundingPI import collate_pim_multiview
+            from starVLA.model.modules.vlm._groundingpi_vision import rgb8_processor
+            from starVLA.model.pim_infra import resolve_infra
 
             standard_pim = (
                 dataset_py == "v00_eef_lerobot" and cfg.framework.name in ("GroundingPIPI05", "Qwen3VLPI05")
@@ -95,6 +97,8 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
                 raise ValueError("preprocess_pim_multiview requires standard continuous-state PIM multiview training")
             processor = AutoProcessor.from_pretrained(cfg.framework.qwenvl.base_vlm, trust_remote_code=True)
             processor.tokenizer.padding_side = "left"
+            if resolve_infra(cfg).uint8_processor:
+                processor.image_processor = rgb8_processor(processor.image_processor)
             collate_fn = partial(collate_pim_multiview, processor=processor,
                                  template=vla_dataset_cfg.get("CoT_prompt", "{instruction}"))
         dataloader_kwargs = {
