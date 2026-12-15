@@ -34,8 +34,8 @@ datasets:
     data_root_dir: null  # set by the launcher: this version's data copy in the node's /dev/shm
     data_mix: v00_eef20
     stats_key: v00_eef20
-    # P(source) is proportional to weight * frames: all 1.0 = proportional to frame counts.
-    # Inside a source, sub-datasets are drawn proportional to frames, then one frame uniformly.
+    # Allocate global batch slots by weight * valid frames. Shuffle each source without replacement.
+    sampling: weighted_without_replacement
     # Sub-datasets are every directory with meta/info.json (metadata_audit/ copies are skipped).
     # cameras: composite slots head/left/right -> ordered video-key candidates (missing -> black).
     # Single-arm sources (right arm only) get a zero-filled, loss-masked left arm.

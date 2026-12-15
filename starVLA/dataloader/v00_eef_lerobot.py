@@ -33,9 +33,9 @@ meta/episodes lacks video offsets can set ``episode_source``: ``rebuild`` (episo
 order in the mp4 files; every file boundary must land on an episode boundary) or a backup-metadata
 join (see ``join_episode_table``).
 
-Sampling (``V00EEFMixture.__getitem__``): every index seeds its own RNG, draws a source with
-probability proportional to ``weight * frames``, then a sub-dataset proportional to its frames,
-then a frame uniformly inside it. With every weight equal to 1 this is uniform over all frames.
+Sampling: weighted_without_replacement assigns global batch slots by weight * valid frames
+and traverses each source's shuffled frames before repeating. Older configs default to
+independent weighted draws with replacement.
 """
 import argparse
 import bisect
@@ -262,13 +262,20 @@ class VideoReader:
         self.pid = None
         self.counts = {}
 
+    @staticmethod
+    def matches(path, rule):
+        # A replaced/repaired file is tried normally.
+        try:
+            st = Path(path).stat()
+        except FileNotFoundError:
+            return False
+        return (st.st_size, st.st_mtime_ns) == (rule['size'], rule['mtime_ns'])
+
     def excluded(self, path, timestamp):
         rule = self.files.get(str(path))
         if not rule or not any(lo <= timestamp <= hi for lo, hi in rule['ranges']):
             return False
-        # Only a candidate bad timestamp costs a stat. A replaced/repaired file is tried normally.
-        st = path.stat()
-        return (st.st_size, st.st_mtime_ns) == (rule['size'], rule['mtime_ns'])
+        return self.matches(path, rule)
 
     def report(self, severity, key, increment, detail, context):
         """Log the first occurrence of each key with its detail, then a running count every 5 minutes."""
@@ -751,11 +758,12 @@ class Subset:
             images.append(decode_frame(path, stamp) if read_video is None else read_video(path, stamp, view))
         return images
 
-    def sample(self, rng, horizon, stats, opts):
+    def sample(self, rng, horizon, stats, opts, g=None):
         """One training sample. ``opts``: representation, training, color_jitter, image_input_mode,
         image_factor, image_max_pixels (see ``V00EEFMixture``)."""
         training = opts['training']
-        g = int(rng.integers(self.frames))
+        if g is None:
+            g = int(rng.integers(self.frames))
         e = bisect.bisect_right(self.ends, g)
         ep = self.episodes.iloc[e]
         frame = g - (int(self.ends[e - 1]) if e else 0)
@@ -1023,6 +1031,7 @@ def finalize(data_root_dir, work_dir, num_shards=1):
 
 class V00EEFMixture(Dataset):
     def __init__(self, data_cfg, training=True):
+        sampling = data_cfg.get('sampling', 'weighted')
         data_cfg = plain_config(data_cfg)
         root = Path(data_cfg.data_root_dir)
         self.index = json.loads((root / 'index.json').read_text())
@@ -1046,7 +1055,7 @@ class V00EEFMixture(Dataset):
         weights = {s['name']: float(s.get('weight', 1.0)) for s in data_cfg.sources}
         self.sources = self.index['sources']
         mass = np.array([weights[s['name']] * s['frames'] for s in self.sources], dtype=np.float64)
-        if (mass < 0).any() or mass.sum() <= 0:
+        if not np.isfinite(mass).all() or (mass < 0).any() or mass.sum() <= 0:
             raise ValueError('Source weights must be non-negative with a positive total')
         self.source_p = mass / mass.sum()
         self.subset_p = [np.array([m['frames'] for m in s['subsets']], np.float64) / s['frames'] for s in self.sources]
@@ -1058,6 +1067,23 @@ class V00EEFMixture(Dataset):
         marker = self.lowdim_dir / 'COMPLETE'
         if not marker.exists() or json.loads(marker.read_text()).get('fingerprint') != self.index['fingerprint']:
             raise ValueError(f'{marker} is missing or belongs to another index; relaunch (the launcher regenerates it)')
+
+        self.frame_order = None
+        if sampling not in ('weighted', 'weighted_without_replacement'):
+            raise ValueError(f'Unsupported sampling mode: {sampling}')
+        if training and sampling == 'weighted_without_replacement':
+            from .v00_sampling import WeightedFrameOrder
+            import torch.distributed as dist
+
+            world = dist.get_world_size() if dist.is_initialized() else 1
+            batch = data_cfg.get('global_batch_size') or data_cfg.per_device_batch_size * world
+            self.frame_order = WeightedFrameOrder(self, weights, batch)
+            # Avoid Accelerate padding the last batch by replaying the first indices.
+            self.length = self.frame_order.length
+
+    def set_epoch(self, epoch):
+        if self.frame_order is not None:
+            self.frame_order.epoch.fill_(epoch)
 
     def __len__(self):
         return self.length
@@ -1076,17 +1102,24 @@ class V00EEFMixture(Dataset):
 
     def __getitem__(self, index):
         index = int(index)
+        order = self.frame_order
+        if order is not None:
+            index += order.start + int(order.epoch) * self.length
+            si, ji, g = order.location(index)
         rng = np.random.default_rng([self.seed, index])
         error = None
         for attempt in range(1, 21):
-            si = int(rng.choice(len(self.sources), p=self.source_p))
-            ji = int(rng.choice(len(self.subset_p[si]), p=self.subset_p[si]))
+            # Reopen the planned frame once. Persistent errors use the bounded legacy fallback.
+            if order is None or attempt > 2:
+                si = int(rng.choice(len(self.sources), p=self.source_p))
+                ji = int(rng.choice(len(self.subset_p[si]), p=self.subset_p[si]))
+                g = None
             source = self.sources[si]['name']
             read_video = partial(self.video_reader.read, source=source, index=index, attempt=attempt)
             try:
                 subset = self.subset(si, ji)
                 options = dict(self.opts, read_video=read_video)
-                sample = subset.sample(rng, self.horizon, self.stats, options)
+                sample = subset.sample(rng, self.horizon, self.stats, options, g)
             except Exception as exc:  # corrupt frame/video: resample, but never silently forever
                 error = exc
                 self.failures += 1

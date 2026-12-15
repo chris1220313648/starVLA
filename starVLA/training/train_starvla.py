@@ -17,6 +17,7 @@ import json
 import os
 import time
 from datetime import timedelta
+from itertools import chain
 from pathlib import Path
 
 # Third-Party Libraries
@@ -269,6 +270,9 @@ class VLATrainer(TrainerUtils):
 
     def _create_data_iterators(self):
         """Create data iterators."""
+        self.frame_order = getattr(self.vla_train_dataloader.dataset, "frame_order", None)
+        if self.frame_order is not None:
+            self.frame_order.start = self.completed_steps * self.total_batch_size
         self.vla_iter = iter(self.vla_train_dataloader)
 
     def _get_next_batch(self):
@@ -365,6 +369,9 @@ class VLATrainer(TrainerUtils):
     def eval_action_model(self, step_metrics: dict = None) -> float:
         """Run simple action-eval on current batch and attach score to metrics."""
         examples = self._get_next_batch()
+        if self.frame_order is not None:
+            # Evaluation must not consume a scheduled training batch.
+            self.vla_iter = chain((examples,), self.vla_iter)
         actions = [example["action"] for example in examples]
         output_dict = _unwrap_model(self.accelerator, self.model).predict_action(
             examples=examples, use_ddim=True, num_ddim_steps=20
