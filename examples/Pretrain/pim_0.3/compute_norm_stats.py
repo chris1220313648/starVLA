@@ -1,15 +1,39 @@
+#!/usr/bin/env python3
 """Compute normalization statistics and the matching lowdim cache without training."""
+import argparse
 import fcntl
 import hashlib
 import json
 import math
 import os
+import sys
 import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+REPO = HERE.parents[2]
+ROOT = REPO / "playground" / "Datasets" / "lowdim" / HERE.name
+
+
+def bootstrap():
+    """Use the same Python environment as training, even from a bare SSH shell."""
+    python = REPO.parent / "envs/starvla/bin/python"
+    if not python.is_file():
+        raise SystemExit(f"Missing shared training environment at {python}")
+    os.environ.update(PYTHONPATH=str(REPO), PIM_VERSION_DIR=str(HERE), PIM_VERSION=HERE.name,
+                      OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1",
+                      NUMEXPR_NUM_THREADS="1", TOKENIZERS_PARALLELISM="false",
+                      NO_ALBUMENTATIONS_UPDATE="1", CUDA_VISIBLE_DEVICES="")
+    for name in ("RANK", "WORLD_SIZE", "LOCAL_RANK"):
+        os.environ.pop(name, None)
+    if Path(sys.prefix).resolve() != python.parent.parent.resolve() and not python.samefile(sys.executable):
+        os.execv(str(python), [str(python), "-Bu", str(Path(__file__).resolve()), *sys.argv[1:]])
+    sys.path.insert(0, str(REPO))
+
 
 MANIFEST = "prepared.json"
 CONTROLS = ("index.json", "dataset_statistics.json", "lowdim/COMPLETE")
@@ -256,3 +280,46 @@ def prepare(root, data_cfg, *, topology=(0, 1, None), workers=None, threads=None
                 pass  # The coordinator may already have exited.
         raise
     print(f"[data] Ready at {root} in {(time.monotonic() - start) / 60:.1f} min")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--multinode", action="store_true", help="run once on each node of the same training job")
+    parser.add_argument("--workers", type=int, help="statistics processes per node (default: auto)")
+    parser.add_argument("--threads", type=int, help="Parquet reader threads per extraction process (default: up to 4)")
+    parser.add_argument("--check", action="store_true", help="only validate an existing shared cache")
+    parser.add_argument("--world-size", type=int, help="validate the training batch before any work")
+    parser.add_argument("overrides", nargs=argparse.REMAINDER, help="training overrides after --")
+    args = parser.parse_args()
+    if any(x is not None and x <= 0 for x in (args.workers, args.threads)):
+        parser.error("workers and threads must be positive")
+    from omegaconf import OmegaConf
+    cfg = OmegaConf.load(HERE / "groundingpipi05_eef20_full.yaml")
+    overrides = args.overrides
+    if overrides and overrides[0] == "--":
+        overrides = overrides[1:]
+    if overrides:
+        from starVLA.training.trainer_utils.trainer_tools import normalize_dotlist_args
+        cfg = OmegaConf.merge(cfg, OmegaConf.from_dotlist(normalize_dotlist_args(overrides)))
+    if args.world_size is not None:
+        from starVLA.training.trainer_utils.batch_size import resolve_batch_size
+        try:
+            micro = resolve_batch_size(cfg, args.world_size)
+        except ValueError as exc:
+            raise SystemExit(f"[batch] {exc}") from exc
+        print(f"[batch] {args.world_size} processes x {micro} samples = {args.world_size * micro}", flush=True)
+    if args.check:
+        try:
+            if not (ROOT / MANIFEST).is_file():
+                raise ValueError(f"{ROOT} is absent or unfinished")
+            validate(ROOT, cfg.datasets.vla_data)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise SystemExit(f"[data] {exc}. Run python3 examples/Pretrain/{HERE.name}/compute_norm_stats.py") from exc
+        return
+    prepare(ROOT, cfg.datasets.vla_data, topology=job_topology() if args.multinode else (0, 1, None),
+            workers=args.workers, threads=args.threads)
+
+
+if __name__ == "__main__":
+    bootstrap()
+    main()
