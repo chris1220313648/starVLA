@@ -4,7 +4,6 @@ from functools import partial
 from accelerate.logging import get_logger
 import numpy as np
 from torch.utils.data import DataLoader
-import numpy as np
 import torch.distributed as dist
 from pathlib import Path
 from starVLA.dataloader.vlm_datasets import make_vlm_dataloader
@@ -38,7 +37,9 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
 
     if dataset_py in ("lerobot_datasets", "robotwin_eef", "robotwin_eef_lerobot", "robodojo_eef_lerobot", "v00_eef_lerobot"):
         from starVLA.dataloader.lerobot_datasets import get_vla_dataset, collate_fn
+        from starVLA.training.trainer_utils.batch_size import resolve_batch_size
         vla_dataset_cfg = cfg.datasets.vla_data
+        batch_size = resolve_batch_size(cfg, dist.get_world_size() if dist.is_initialized() else 1)
 
         if dataset_py == "robotwin_eef":
             from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_dataset import get_vla_dataset
@@ -93,7 +94,7 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
             collate_fn = partial(collate_pim_multiview, processor=processor,
                                  template=vla_dataset_cfg.get("CoT_prompt", "{instruction}"))
         dataloader_kwargs = {
-            "batch_size": cfg.datasets.vla_data.per_device_batch_size,
+            "batch_size": batch_size,
             "collate_fn": collate_fn,
             "num_workers": num_workers,
             "pin_memory": bool(vla_dataset_cfg.get("pin_memory", True)),

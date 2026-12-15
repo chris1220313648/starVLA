@@ -46,6 +46,7 @@ from starVLA.dataloader import build_dataloader
 from starVLA.model.framework.base_framework import build_framework
 from starVLA.model.framework.share_tools import apply_config_compat
 from starVLA.training.trainer_utils.config_tracker import AccessTrackedConfig, wrap_config
+from starVLA.training.trainer_utils.batch_size import resolve_batch_size, validate_deepspeed_batch_size
 from starVLA.training.trainer_utils.experiment_logger import ExperimentLogger
 from starVLA.training.trainer_utils.trainer_tools import TrainerUtils, normalize_dotlist_args, setup_optimizer_and_scheduler
 
@@ -176,6 +177,8 @@ class VLATrainer(TrainerUtils):
             self.vla_train_dataloader,
         )
 
+        if self.accelerator.distributed_type == DistributedType.DEEPSPEED:
+            validate_deepspeed_batch_size(self.model, self.config, self.accelerator.num_processes)
         self.experiment_logger = ExperimentLogger(self.config, self.accelerator)
         _training_barrier(self.accelerator)
 
@@ -261,6 +264,7 @@ class VLATrainer(TrainerUtils):
             engine_step = getattr(self.model, "global_steps", None)
             if engine_step is not None:
                 metrics["optimizer_step"] = int(engine_step)
+            metrics["global_batch_size"] = self.total_batch_size
             self._write_metrics(metrics, self.vla_train_dataloader)
 
     def _create_data_iterators(self):
@@ -454,6 +458,7 @@ def main(cfg, *, dedicated_process=False) -> None:
     # The Accelerator is created before CLI config loading. Its default is one
     # microbatch, even when the DeepSpeed JSON specifies a larger accumulation.
     # Keep optimizer-step counters, callbacks and scheduler timing in agreement.
+    resolve_batch_size(cfg, accelerator.num_processes)
     configure_gradient_accumulation(cfg, accelerator)
 
     output_dir = setup_directories(cfg=cfg)
