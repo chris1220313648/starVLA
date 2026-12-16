@@ -695,6 +695,8 @@ def load_lowdim(meta, lowdim_dir):
     texts, ids, offs = _task_texts_from(d), d['task_ids'], d['task_offsets']
     table = {'episode_index': d['episode_index'], 'length': d['length'],
              'tasks': [[texts[i] for i in ids[offs[k]:offs[k + 1]]] for k in range(len(offs) - 1)]}
+    if 'frame_offset' in d:
+        table['frame_offset'] = d['frame_offset']
     for i, cam in enumerate(cams):
         prefix = f'videos/observation.images.{cam}/'
         table[prefix + 'chunk_index'], table[prefix + 'file_index'] = d[f'v{i}_chunk'], d[f'v{i}_file']
@@ -790,6 +792,7 @@ class Subset:
         mask = valid[:, None] & present[None]
         state = np.where(present, normalize(state[:1], stats['state']), 0).astype(np.float32)
         action = np.where(mask, normalize(action, stats['action']), 0).astype(np.float32)
+        frame += int(ep.get('frame_offset', 0))  # original frame in the packed video
         frames = self.frame_images(ep, frame, opts.get('read_video'))
         if opts['image_input_mode'] == 'multi_view':
             # Natural aspect ratio per view; views the robot does not have are left out.
@@ -844,6 +847,8 @@ def source_settings(data_cfg):
             raise ValueError('Use stats_episodes_per_subset: all with stats_quantile_method: histogram')
         # Leave the original fingerprint unchanged for sampled configurations.
         settings['stats_quantile_method'] = method
+    if any(s.get('segments_dir') for s in settings['sources']):
+        settings['segment_version'] = 1
     return settings
 
 
@@ -948,6 +953,8 @@ def _full_subset_stats(meta, lowdim_dir, settings, first=0, stop=None):
     if actions.count != int(action_rows[first:stop].sum()):
         raise RuntimeError('Action histogram count disagrees with the valid horizon target count')
     state_moment, state_bins = states.finish('state')
+    if not actions.count:  # a shard of single-frame next-state segments
+        return states.count, stop - first, [state_moment], dict(state=state_bins)
     action_moment, action_bins = actions.finish('action', subset.frames / int(action_rows.sum()))
     return states.count, stop - first, [state_moment, action_moment], dict(state=state_bins, action=action_bins)
 
@@ -980,6 +987,7 @@ def plan(data_cfg, work_dir, workers=32):
     sources = []
     full = settings.get('stats_quantile_method') == 'histogram'
     expected_frames = []
+    work_dir.mkdir(parents=True, exist_ok=True)
     with ThreadPoolExecutor(workers) as pool:
         for source, roots in zip(settings['sources'], source_roots(settings)):
             cameras = {**DEFAULT_CAMERAS, **(source.get('cameras') or {})}
@@ -987,9 +995,11 @@ def plan(data_cfg, work_dir, workers=32):
             for meta in subsets:
                 expected_frames.append(meta.pop('expected_frames'))
                 meta['episode_source'] = source.get('episode_source') or 'meta'
+            if source.get('segments_dir'):
+                from starVLA.dataloader.v00_segments import prepare_segments
+                prepare_segments(source, subsets, work_dir.resolve())
             sources.append(dict(name=source['name'], path=source['path'], subsets=subsets))
             print(f'[data] {source["name"]}: {len(subsets)} sub-datasets', flush=True)
-    work_dir.mkdir(parents=True, exist_ok=True)
     write_atomic(work_dir / 'plan.json', json.dumps(dict(
         fingerprint=fingerprint(settings), settings=settings, stats_key=data_cfg.get('stats_key', 'v00_eef'),
         normalization=data_cfg.get('normalization', 'legacy'),
@@ -1000,6 +1010,11 @@ def _build_subset(job):
     i, meta, cache, settings, threads = job
     try:
         data, arrays = lowdim_arrays(meta, threads)
+        if 'segments' in meta:
+            from starVLA.dataloader.v00_segments import compact
+            data, arrays = compact(data, arrays, meta.pop('segments'))
+            if not len(data):
+                return i, dict(meta=meta, error='No frames retained by cleaning')
         changed = write_lowdim(meta, cache / LOWDIM_DIR, data, arrays)
         rows = len(data)
         if settings.get('stats_quantile_method') == 'histogram':

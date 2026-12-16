@@ -111,6 +111,9 @@ def metadata_digest(settings):
 
     jobs, extra = [], []
     for source, roots in zip(settings["sources"], source_roots(settings)):
+        if source.get("segments_dir"):
+            from starVLA.dataloader.v00_segments import index_files
+            extra.extend((str(p), sha256(p)) for p in index_files(source["segments_dir"]))
         spec = source.get("episode_source")
         jobs.extend((root, spec) for root in roots)
         if isinstance(spec, dict):
@@ -189,6 +192,7 @@ def validate(root, data_cfg):
     if metadata_digest(index["settings"]) != metadata:
         raise ValueError("source metadata changed after preparation")
     print(f'[data] verified {index["total_frames"]:,} frames, {len(index["skipped"])} skipped subsets')
+    return index
 
 
 def save_plots(root, data_cfg, histograms, output_dir):
@@ -207,7 +211,7 @@ def plot_only(root, data_cfg, workers, output_dir):
 
     with (root / ".prepare.lock").open("rb") as lock:
         fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        index, _ = checked_cache(root, data_cfg)
+        index = validate(root, data_cfg)
         settings = index["settings"]
         if settings.get("stats_quantile_method") != "histogram":
             raise ValueError("--plot-only requires a cache built with stats_quantile_method: histogram")

@@ -50,28 +50,35 @@ datasets:
     # Single-arm sources (right arm only) get a zero-filled, loss-masked left arm.
     sources:
       - name: molmoact2
+        segments_dir: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/process_final_pim0.3_lifuhao/MolmoAct2-BimanualYAM/v00
         path: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/MolmoAct2-BimanualYAM-Dataset_Lerobotv3_eef_v0.0
         weight: 1.0
       - name: robocoin
+        segments_dir: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/process_final_pim0.3_lifuhao/robocoin/v00
         path: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/robocoin_Lerobotv3_unified_part_v0_0
         weight: 1.0
       - name: droid
+        segments_dir: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/process_final_pim0.3_lifuhao/droid/v00
         path: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/DreamZero-DROID-Data_Lerobotv3_v0_0
         weight: 1.0
         cameras: {head: [left], left: [], right: [wrist]}  # exterior-1 as head, wrist on the right slot
       - name: interndata_a1_sim
+        segments_dir: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/process_final_pim0.3_lifuhao/interdata-sim-a1/v00
         path: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/InternData-A1-sim_v0_0
         weight: 0.1
       - name: galbot
+        segments_dir: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/process_final_pim0.3_lifuhao/galbot/v00
         path: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/galbot_Lerobotv3_v0_0
         weight: 1.0
       - name: agibot_beta
+        segments_dir: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/process_final_pim0.3_lifuhao/agibot/v00
         path: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/agibot-beta_v0_0
         weight: 0.3
         # No meta/episodes: episodes/video offsets are rebuilt from the data parquet and mp4
         # frame counts (sub-datasets whose files do not align are rejected). Quaternions are xyzw.
         episode_source: rebuild
       - name: rh20t
+        segments_dir: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/process_final_pim0.3_lifuhao/rh20t_anno/v00
         path: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/RoboInter-Data_Lerobotv3/lerobot_rh20t_anno_v0_0
         weight: 1.0
         # Euler state + delta actions: the next absolute state is used as the action target.

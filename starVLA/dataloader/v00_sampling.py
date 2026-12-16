@@ -19,6 +19,7 @@ import torch.distributed as dist
 
 def _exclude_video(keep, meta, episodes, ends, ranges):
     """Use exactly the timestamps and inclusive endpoints used by Subset.frame_images."""
+    offsets = episodes.get('frame_offset')
     for i, cam in enumerate(episodes['cams'].tolist()):
         chunks, files, starts = (episodes[f'v{i}_{k}'] for k in ('chunk', 'file', 'from'))
         for e, start in enumerate(starts[:len(ends)]):
@@ -28,7 +29,8 @@ def _exclude_video(keep, meta, episodes, ends, ranges):
             if not intervals:
                 continue
             base = int(ends[e - 1]) if e else 0
-            times = float(start) + np.arange(int(ends[e]) - base) / meta['fps']
+            first = int(offsets[e]) if offsets is not None else 0
+            times = float(start) + (first + np.arange(int(ends[e]) - base)) / meta['fps']
             for lo, hi in intervals:
                 keep[base + times.searchsorted(lo):base + times.searchsorted(hi, 'right')] = False
 
