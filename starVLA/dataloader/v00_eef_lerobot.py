@@ -15,8 +15,8 @@ does not have are zero-filled and masked out of the action loss (``action_mask``
                  as rot6d. Grippers stay absolute.
 
 Normalization (``dataset_statistics.json`` stores per-dim ``norm_low/norm_high/norm_clip``):
-state and abs actions use min-max for xyz/gripper and leave rot6d as is; state_rel_so3 actions
-use frame-weighted q01/q99 for the relative xyz and rot6d (clipped at +-2) and min-max for grippers.
+``quantile`` maps q01/q99 to -1/+1 and clips at ±2 for all state and action dimensions. The default ``legacy``
+uses these bounds only for relative xyz and rot6d, with min-max for other xyz/gripper and raw rot6d.
 
 A data version (``data_root_dir``, one directory per version) can be prepared offline or at launch.
 The three preparation commands are:
@@ -181,12 +181,9 @@ def normalize(values, stats):
 
 
 def norm_bounds(stat, quantile_dims):
-    """Per-dim normalization contract stored next to the raw statistics.
+    """Map quantile dimensions using q01/q99 and allow tails up to ±2.
 
-    Default: min-max for xyz/gripper, rot6d left as is ([-1, 1] -> identity), clipped to [-1, 1].
-    ``quantile_dims`` (relative xyz/rot6d of state_rel_so3) use q01/q99 instead, as openpi does,
-    so the 1% tails map slightly beyond +-1; they are bounded at +-QUANTILE_CLIP so corrupt
-    frames cannot produce huge targets.
+    Other dimensions keep the legacy min-max or raw rot6d bounds and clip at ±1.
     """
     low, high = np.array(stat['min'], np.float64), np.array(stat['max'], np.float64)
     clip = np.ones(DIM)
@@ -198,6 +195,18 @@ def norm_bounds(stat, quantile_dims):
     return dict(norm_low=low.tolist(), norm_high=high.tolist(), norm_clip=clip.tolist(),
                 norm_mode=['quantile' if d in quantile_dims else ('rot6d_raw' if d in ROTATION_DIMS else 'minmax')
                            for d in range(DIM)])
+
+
+def apply_normalization(stats, representation, normalization):
+    """Derive effective bounds from raw statistics for both preparation and training."""
+    for key in ('state', 'action'):
+        if normalization == 'quantile':
+            dims = list(range(DIM))
+        elif key == 'action' and representation == 'state_rel_so3':
+            dims = XYZ_DIMS + ROTATION_DIMS
+        else:
+            dims = []
+        stats[key].update(norm_bounds(stats[key], dims))
 
 
 def weighted_quantiles(values, weights, qs):
@@ -820,6 +829,9 @@ def plain_config(data_cfg):
 def source_settings(data_cfg):
     """The data_cfg keys that determine the prepared index and statistics, as plain JSON."""
     from omegaconf import OmegaConf
+    # Both modes use the same raw statistics, so switching modes does not invalidate the cache.
+    if data_cfg.get('normalization', 'legacy') not in ('legacy', 'quantile'):
+        raise ValueError("datasets.vla_data.normalization must be 'legacy' or 'quantile'")
     keys = ('sources', 'max_subsets_per_source', 'max_episodes_per_subset', 'stats_episodes_per_subset',
             'action_horizon', 'action_representation', 'seed')
     settings = OmegaConf.to_container(OmegaConf.create({k: data_cfg.get(k) for k in keys}), resolve=True)
@@ -980,6 +992,7 @@ def plan(data_cfg, work_dir, workers=32):
     work_dir.mkdir(parents=True, exist_ok=True)
     write_atomic(work_dir / 'plan.json', json.dumps(dict(
         fingerprint=fingerprint(settings), settings=settings, stats_key=data_cfg.get('stats_key', 'v00_eef'),
+        normalization=data_cfg.get('normalization', 'legacy'),
         sources=sources, expected_frames=expected_frames if full else [])) + '\n')
 
 
@@ -1199,9 +1212,8 @@ def finalize(data_root_dir, work_dir, num_shards=1):
                 rows = [(v[:, d], np.full(len(v), w)) for v, w, present in pooled[key] if present[d]]
                 column, weight = np.concatenate([r[0] for r in rows])[:, None], np.concatenate([r[1] for r in rows])
                 stat['q01'][d], stat['q99'][d] = weighted_quantiles(column, weight, [0.01, 0.99])[:, 0]
-        stat = {name: value.tolist() for name, value in stat.items()}
-        rel = key == 'action' and settings['action_representation'] == 'state_rel_so3'
-        stats[key] = dict(stat, **norm_bounds(stat, XYZ_DIMS + ROTATION_DIMS if rel else []))
+        stats[key] = {name: value.tolist() for name, value in stat.items()}
+    apply_normalization(stats, settings['action_representation'], plan.get('normalization', 'legacy'))
     total = sum(s['frames'] for s in sources)
     index = dict(version=INDEX_VERSION, fingerprint=plan['fingerprint'], settings=settings, stats_key=plan['stats_key'],
                  action_representation=settings['action_representation'], total_frames=total, sources=sources,
@@ -1222,11 +1234,13 @@ def finalize(data_root_dir, work_dir, num_shards=1):
     changed = sum(results[j].get('changed', False) for j in kept)
     print(f'[data] {cache}: {len(kept)} sub-datasets ({changed} rewritten), {len(skipped)} skipped, '
           f'{frames} frames, {size / 1e9:.1f} GB', flush=True)
+    return histograms if full else None
 
 
 class V00EEFMixture(Dataset):
     def __init__(self, data_cfg, training=True):
         sampling = data_cfg.get('sampling', 'weighted')
+        normalization = data_cfg.get('normalization', 'legacy')
         data_cfg = plain_config(data_cfg)
         root = Path(data_cfg.data_root_dir)
         self.index = json.loads((root / 'index.json').read_text())
@@ -1234,6 +1248,8 @@ class V00EEFMixture(Dataset):
             raise ValueError(f'{root} was prepared for other sources/settings; rebuild the normalization cache')
         self.stats_all = json.loads((root / 'dataset_statistics.json').read_text())
         self.stats = self.stats_all[self.index['stats_key']]
+        # A previous run may have prepared the same cache with different normalization bounds.
+        apply_normalization(self.stats, self.index['action_representation'], normalization)
         self.horizon = int(data_cfg.get('action_horizon', 32))
         self.seed = int(data_cfg.get('seed', 42))
         # image_input_mode: composite = one 320x384 canvas; multi_view = one natural-aspect image

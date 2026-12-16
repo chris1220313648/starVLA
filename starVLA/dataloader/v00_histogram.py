@@ -84,3 +84,71 @@ def quantiles(histogram, lo, hi):
         idx = np.searchsorted(cdf, cdf[-1] * np.array([0.01, 0.99]))
         answer[:, d] = np.clip(bin_values(idx).astype(np.float64), lo[d], hi[d])
     return answer
+
+
+def _plot_bins(row, lo, hi, q01, q99):
+    """Re-bin occupied float centers in value space. Keep the full mass as the denominator."""
+    ids = np.flatnonzero(row)
+    values = np.clip(bin_values(ids).astype(np.float64), lo, hi)
+    weights = row[ids]
+    total = weights.sum()
+    if not 0 < total < np.inf:
+        raise ValueError('Expected positive finite histogram mass')
+    span = q99 - q01
+    if span > 0 and hi - lo > 2 * span:
+        # A single corrupt pose can put the extrema more than 30 orders of magnitude apart.
+        lo, hi = max(lo, q01 - .2 * span), min(hi, q99 + .2 * span)
+    if lo == hi:
+        pad = max(1e-3, abs(lo) * .05)
+        lo, hi = lo - pad, hi + pad
+    counts, edges = np.histogram(values, bins=100, range=(lo, hi), weights=weights)
+    outside = weights[(values < lo) | (values > hi)].sum()
+    return counts * (100 / total), edges, 100 * outside / total
+
+
+def plot_distributions(histograms, stats, representation, output_dir):
+    """Render the same per-arm, frame-weighted distributions used for EEF20 quantiles."""
+    import tempfile
+    from pathlib import Path
+    from matplotlib.figure import Figure
+
+    fields = ('X', 'Y', 'Z', 'R11', 'R21', 'R31', 'R12', 'R22', 'R32', 'Gripper')
+    output_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=output_dir) as tmp:
+        for key in ('state', 'action'):
+            fig = Figure(figsize=(19, 13), facecolor='white')
+            axes = fig.subplots(4, 5).ravel()
+            fig.subplots_adjust(left=.05, right=.985, bottom=.068, top=.87, wspace=.28, hspace=.91)
+            fig.text(.05, .949, f'{key.capitalize()} distribution', fontsize=23, weight='bold', color='#172b44')
+            mode = representation if key == 'action' else 'absolute'
+            fig.text(.05, .918, f'{mode}   /   {stats["num_transitions"]:,} frames   /   '
+                     '100 bins   /   share of valid frame weight per dimension (%) before normalization',
+                     fontsize=11, color='#455971')
+            for d, (ax, row) in enumerate(zip(axes, histograms[key], strict=True)):
+                lo, hi, mean, q01, q99 = (stats[key][name][d] for name in ('min', 'max', 'mean', 'q01', 'q99'))
+                mass, edges, outside = _plot_bins(row, lo, hi, q01, q99)
+                arm, color = ('Left', '#2475af') if d < 10 else ('Right', '#008572')
+                ax.stairs(mass, edges, fill=True, color=color, alpha=.83)
+                ax.set_xlim(edges[0], edges[-1])
+                ax.axvline(mean, color='#bd3d38', lw=1.5, label='Mean')
+                ax.axvline(q01, color='#d68b00', lw=1.5, ls='--', label='Q01')
+                ax.axvline(q99, color='#7639ad', lw=1.5, ls='--', label='Q99')
+                ax.set_title(f'{d:02}   {arm}  /  {fields[d % 10]}', loc='left', fontsize=12, weight='bold', color=color)
+                arrow = '← ' if mean < edges[0] else '→ ' if mean > edges[-1] else ''
+                ax.set_title(f'{arrow}mean {mean:.3g}', loc='right', fontsize=9, color='#bd3d38')
+                detail = f'min {lo:.3g}    max {hi:.3g}'
+                if outside:
+                    detail += f'    {outside:.2g}% outside'
+                ax.set_xlabel(f'Q01 {q01:.3g}    Q99 {q99:.3g}\n{detail}', fontsize=9, color='#455971')
+                ax.locator_params(axis='both', nbins=5)
+                ax.tick_params(labelsize=9, colors='#455971', length=0, pad=5)
+                ax.spines[:].set_visible(False)
+                ax.set_axisbelow(True)
+                ax.grid(axis='y', color='#e2e8ef')
+            fig.legend(*axes[0].get_legend_handles_labels(), loc='upper right', bbox_to_anchor=(.985, .985),
+                       ncol=3, frameon=False, fontsize=12)
+            fig.savefig(Path(tmp) / f'{key}_distribution.png', dpi=160)
+            fig.clear()
+        for path in Path(tmp).glob('*.png'):
+            path.replace(output_dir / path.name)
+            print(f'[stats] Wrote {output_dir / path.name}', flush=True)

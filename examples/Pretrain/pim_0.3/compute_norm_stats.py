@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compute normalization statistics and the matching lowdim cache without training."""
+"""Compute normalization statistics, state/action histograms and the matching lowdim cache."""
 import argparse
 import fcntl
 import hashlib
@@ -164,7 +164,7 @@ def seal(root, data_cfg, metadata):
     write_atomic(root / MANIFEST, json.dumps(manifest, sort_keys=True) + "\n")
 
 
-def validate(root, data_cfg):
+def checked_cache(root, data_cfg):
     manifest = json.loads((root / MANIFEST).read_text())
     if manifest["controls"] != {name: sha256(root / name) for name in CONTROLS}:
         raise ValueError("index, stats or COMPLETE checksum mismatch")
@@ -181,9 +181,52 @@ def validate(root, data_cfg):
 
     with ThreadPoolExecutor(16) as pool:
         list(pool.map(verify_file, manifest["files"].items()))
-    if metadata_digest(index["settings"]) != manifest["metadata"]:
+    return index, manifest["metadata"]
+
+
+def validate(root, data_cfg):
+    index, metadata = checked_cache(root, data_cfg)
+    if metadata_digest(index["settings"]) != metadata:
         raise ValueError("source metadata changed after preparation")
     print(f'[data] verified {index["total_frames"]:,} frames, {len(index["skipped"])} skipped subsets')
+
+
+def save_plots(root, data_cfg, histograms, output_dir):
+    from starVLA.dataloader.v00_histogram import plot_distributions
+
+    stats = json.loads((root / "dataset_statistics.json").read_text())[data_cfg.stats_key]
+    plot_distributions(histograms, stats, data_cfg.get("action_representation") or "abs", output_dir)
+
+
+def plot_only(root, data_cfg, workers, output_dir):
+    """Reconstruct missing histograms using only the prepared lowdim arrays, never the videos."""
+    import multiprocessing
+    import matplotlib.figure  # Fail before a full cache scan if plotting is unavailable.
+    from starVLA.dataloader import v00_eef_lerobot as data
+    from starVLA.dataloader.v00_histogram import empty_histograms, merge_sparse
+
+    with (root / ".prepare.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        index, _ = checked_cache(root, data_cfg)
+        settings = index["settings"]
+        if settings.get("stats_quantile_method") != "histogram":
+            raise ValueError("--plot-only requires a cache built with stats_quantile_method: histogram")
+        metas = [m for s in index["sources"] for m in s["subsets"]]
+        metas.sort(key=lambda m: m["frames"], reverse=True)
+        jobs = ((i, m, root / data.LOWDIM_DIR, settings, 0, m["episodes"]) for i, m in enumerate(metas))
+        histograms = empty_histograms(data.DIM)
+        total, done, last = index["total_frames"], 0, time.monotonic()
+        print(f"[stats] Reading {total:,} cached frames with {workers} process(es)", flush=True)
+        with multiprocessing.get_context("fork").Pool(min(workers, len(metas))) as pool:
+            for _, frames, _, samples in pool.imap_unordered(data._stats_piece, jobs):
+                merge_sparse(histograms, samples)
+                done += frames
+                if done == total or time.monotonic() - last >= 60:
+                    last = time.monotonic()
+                    print(f"[stats] {done:,}/{total:,} frames ({done / total:.1%})", flush=True)
+        if done != total:
+            raise ValueError(f"Incomplete histogram: {done}/{total} frames")
+        save_plots(root, data_cfg, histograms, output_dir)
 
 
 @contextmanager
@@ -231,7 +274,7 @@ def wait_for(store, keys):
         time.sleep(1)
 
 
-def prepare(root, data_cfg, *, topology=(0, 1, None), workers=None, threads=None):
+def prepare(root, data_cfg, *, topology=(0, 1, None), workers=None, threads=None, plot_dir=None):
     from starVLA.dataloader import v00_eef_lerobot as data
 
     rank, nodes, store = topology
@@ -261,9 +304,15 @@ def prepare(root, data_cfg, *, topology=(0, 1, None), workers=None, threads=None
             if rank == 0:
                 if store is not None:
                     wait_for(store, [f"done-{i}" for i in range(nodes)])
-                data.finalize(root, work, num_shards=nodes)
+                histograms = data.finalize(root, work, num_shards=nodes)
                 print("[data] Checking source metadata and hashing prepared files...", flush=True)
                 seal(root, data_cfg, metadata)
+                if histograms is not None:
+                    try:
+                        save_plots(root, data_cfg, histograms, plot_dir or root)
+                    except Exception as exc:
+                        # Figures are optional diagnostics, never a prerequisite for training.
+                        print(f"[stats] WARNING: plots may be stale ({exc}). Retry with --plot-only.", file=sys.stderr)
         # Release the writer lock before peers try to take shared locks for staging.
         if store is not None:
             if rank == 0:
@@ -288,9 +337,14 @@ def main():
     parser.add_argument("--workers", type=int, help="statistics processes per node (default: auto)")
     parser.add_argument("--threads", type=int, help="Parquet reader threads per extraction process (default: up to 4)")
     parser.add_argument("--check", action="store_true", help="only validate an existing shared cache")
+    parser.add_argument("--plot-only", action="store_true",
+                        help="read all cached lowdim frames to plot without rebuilding (single node, default 1 worker)")
+    parser.add_argument("--plot-dir", type=Path, help="PNG output directory (default: next to dataset_statistics.json)")
     parser.add_argument("--world-size", type=int, help="validate the training batch before any work")
     parser.add_argument("overrides", nargs=argparse.REMAINDER, help="training overrides after --")
     args = parser.parse_args()
+    if args.plot_only and (args.check or args.multinode):
+        parser.error("--plot-only cannot be combined with --check or --multinode")
     if any(x is not None and x <= 0 for x in (args.workers, args.threads)):
         parser.error("workers and threads must be positive")
     from omegaconf import OmegaConf
@@ -316,8 +370,11 @@ def main():
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise SystemExit(f"[data] {exc}. Run python3 examples/Pretrain/{HERE.name}/compute_norm_stats.py") from exc
         return
+    if args.plot_only:
+        plot_only(ROOT, cfg.datasets.vla_data, args.workers or 1, args.plot_dir or ROOT)
+        return
     prepare(ROOT, cfg.datasets.vla_data, topology=job_topology() if args.multinode else (0, 1, None),
-            workers=args.workers, threads=args.threads)
+            workers=args.workers, threads=args.threads, plot_dir=args.plot_dir)
 
 
 if __name__ == "__main__":

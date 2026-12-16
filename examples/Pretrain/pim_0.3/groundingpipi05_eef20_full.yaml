@@ -92,6 +92,7 @@ datasets:
     max_episodes_per_subset: null
     stats_episodes_per_subset: all
     stats_quantile_method: histogram
+    normalization: quantile
     action_horizon: 32
     # abs: absolute poses. state_rel_so3: xyz_k - xyz_t and R_k @ R_t^T (rot6d) relative to the
     # current state t for every chunk step; grippers stay absolute.
