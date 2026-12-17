@@ -38,6 +38,11 @@ copy_tree() {
     rsync -a --delete --exclude=__pycache__ "$src/" "$dest/"
 }
 copy_tree "$repo/../envs/starvla" "$root/envs/starvla"
+# The optional SDK overlay has its own protobuf. Keep the shared training env intact.
+if [[ -d $repo/../envs/starvla_swanlab ]]; then
+    copy_tree "$repo/../envs/starvla_swanlab" "$root/envs/starvla_swanlab" ||
+        echo "Warning: SwanLab overlay sync failed. Local metrics remain enabled." >&2
+fi
 copy_tree "$repo/../envs/rdma-core-39" "$root/envs/rdma-core-39"
 copy_tree "$repo/playground/Pretrained_models/$model" "$repo_local/playground/Pretrained_models/$model"
 # --delete: a module removed from the shared checkout must not stay importable here.
@@ -90,6 +95,9 @@ export PIM_RUNTIME_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 export PATH="$PIM_RUNTIME_ROOT/envs/starvla/bin:$PATH"
 # The production launcher sets PYTHONPATH to the shared checkout. Use the local checkout in all children.
 export PYTHONPATH="$PIM_RUNTIME_ROOT/starVLA"
+if [[ -d $PIM_RUNTIME_ROOT/envs/starvla_swanlab/swanlab ]]; then
+    export PYTHONPATH="$PYTHONPATH:$PIM_RUNTIME_ROOT/envs/starvla_swanlab"
+fi
 rdma_root="$PIM_RUNTIME_ROOT/envs/rdma-core-39/root"
 rdma_lib="$rdma_root/usr/lib/x86_64-linux-gnu"
 export LD_LIBRARY_PATH="$rdma_lib:$rdma_root/lib/x86_64-linux-gnu:$rdma_lib/libibverbs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
