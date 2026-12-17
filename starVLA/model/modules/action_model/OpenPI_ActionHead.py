@@ -136,6 +136,7 @@ class OpenPIActionHeadBase(nn.Module):
         self.gemma_expert = OpenPIGemma(config, use_adarms=self.use_adarms)
         self.action_in_proj = nn.Linear(self.action_dim, self.width)
         self.action_out_proj = nn.Linear(self.width, self.action_dim)
+        self.fp32_action_output = False
 
     @property
     def model(self):
@@ -199,6 +200,10 @@ class OpenPIActionHeadBase(nn.Module):
         raise NotImplementedError
 
     def decode_action_velocity(self, action_hidden_states: torch.Tensor) -> torch.Tensor:
+        if (self.fp32_action_output and self.training and action_hidden_states.is_cuda
+                and self.action_out_proj.weight.dtype == torch.float32):
+            with torch.autocast("cuda", enabled=False):
+                return self.action_out_proj(action_hidden_states[:, -self.action_horizon :].float())
         action_hidden_states = action_hidden_states[:, -self.action_horizon :].to(self.action_out_proj.weight.dtype)
         return self.action_out_proj(action_hidden_states).to(torch.float32)
 

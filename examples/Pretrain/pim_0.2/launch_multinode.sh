@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# One click, run once on every node: bash examples/Pretrain/<VERSION>/launch_multinode.sh [--key value ...]
+# Run once per node: bash examples/Pretrain/<VERSION>/launch_multinode.sh [--key value ...]
 # New version: copy this folder, set VERSION below and edit the YAML next to this script.
 # Extra --key value arguments override the YAML for one run (e.g. --trainer.max_train_steps 20).
 
@@ -19,24 +19,14 @@ if (( $# )) && [[ $1 != --* ]]; then
     exit 2
 fi
 script=$(realpath "$0")
-folder=$(basename "$(dirname "$script")")
+shared_here=$(dirname "$script")
+folder=${shared_here##*/}
 [[ $VERSION == "$folder" ]] || { echo "VERSION=$VERSION but this script is in examples/Pretrain/$folder; set VERSION=$folder" >&2; exit 2; }
 
-shared_repo=$(realpath "$(dirname "$script")/../../..")
-# Node-local copy of env, model and code under root's private home (not world-writable /tmp),
-# re-synced on every launch so only changed files are copied.
-export PIM_RUNTIME_ROOT=$HOME/.cache/starvla_runtime
-bash "$shared_repo/examples/Pretrain/$VERSION/stage_runtime.sh"
-source "$PIM_RUNTIME_ROOT/activate.sh"
-repo=$PIM_RUNTIME_ROOT/starVLA
-here=$repo/examples/Pretrain/$VERSION
-cd "$repo"
-if ! ldconfig -p | grep -F 'libibverbs.so.1' >/dev/null; then
-    rdma=$PWD/../envs/rdma-core-39/root
-    lib=$rdma/usr/lib/x86_64-linux-gnu
-    export LD_LIBRARY_PATH="$lib:$rdma/lib/x86_64-linux-gnu:$lib/libibverbs${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-    export RDMAV_DRIVERS=${RDMAV_DRIVERS:-${IBV_DRIVERS:-mlx5}}
-fi
+shared_repo=$(realpath "$shared_here/../../..")
+data=$shared_repo/playground/Datasets/lowdim/$VERSION
+cache=/dev/shm/lowdim/$VERSION
+export PIM_VERSION=$VERSION PIM_VERSION_DIR=$shared_here
 
 # The platform sets these for the job's first process (PID 1). They are read from there rather than
 # from this shell, whose copy comes from an /etc/environment that keeps lines of earlier jobs.
@@ -51,73 +41,93 @@ port=$(job_env MASTER_PORT)
 nodes=$(job_env PET_NNODES)
 rank=$(job_env PET_NODE_RANK)
 gpus=$(nvidia-smi -L | wc -l)
+if [[ -v CUDA_VISIBLE_DEVICES ]]; then
+    IFS=, read -ra visible <<< "$CUDA_VISIBLE_DEVICES"
+    gpus=${#visible[@]}
+    if [[ $CUDA_VISIBLE_DEVICES == -1 ]]; then gpus=0; fi
+fi
+(( gpus > 0 )) || { echo "No visible GPU devices" >&2; exit 2; }
+# Reachability only. A 404 at the API root still means that TLS and HTTP worked.
+# No credentials are sent by this probe. Only the global main process reads the key.
+if (( rank == 0 )); then
+    export SWANLAB_API_KEY_FILE=${SWANLAB_API_KEY_FILE:-$shared_repo/../.secrets/swanlab_api_key}
+    if [[ ${SWANLAB_MODE:-online} == online ]]; then
+        if ! curl -q -sS -I --connect-timeout 3 --max-time 5 -o /dev/null https://api.swanlab.cn/; then
+            export SWANLAB_MODE=offline
+            echo "[swanlab] API unreachable. Continuing with offline logs." >&2
+        fi
+    fi
+fi
+
+# Reject a reused run before spending time on preparation.
+run_id=${RUN_NAME:-$VERSION}
+run_root=$shared_repo/playground/Checkpoints
+output=$run_root/$run_id
+if [[ -e $output/train_node$rank.log ]] || { (( rank == 0 )) && [[ -e $output ]]; }; then
+    echo "Run directory already used: $output (set RUN_NAME)" >&2
+    exit 2
+fi
+
+norm_stats=("$shared_repo/../envs/starvla/bin/python" -Bu "$shared_here/compute_norm_stats.py"
+            --world-size "$((nodes * gpus))")
+# Never replace a published but incompatible cache as a side effect of a launch.
+if [[ ! -e $data/prepared.json ]]; then
+    echo "[data] Preparing missing normalization statistics on $nodes node(s)"
+    "${norm_stats[@]}" --multinode -- "$@"
+fi
+
+# Keep a shared lock through staging so a new preparation cannot change files underneath us.
+[[ -f $data/.prepare.lock ]] || { echo "Missing preparation lock. Run python3 $shared_here/compute_norm_stats.py" >&2; exit 1; }
+exec 8<"$data/.prepare.lock"
+flock -n -s 8 || { echo "Preparation in progress at $data" >&2; exit 1; }
+"${norm_stats[@]}" --check -- "$@"
+
+export PIM_RUNTIME_ROOT=$HOME/.cache/starvla_runtime
+bash "$shared_here/stage_runtime.sh"
+source "$PIM_RUNTIME_ROOT/activate.sh"
+repo=$PIM_RUNTIME_ROOT/starVLA
+here=$repo/examples/Pretrain/$VERSION
+cd "$repo"
 python="$PWD/../envs/starvla/bin/python"
 config=$here/qwen3vlpi05_eef20_full.yaml
 # Read by the YAML (${oc.env:PIM_VERSION_DIR}) so version files are never taken from another folder.
 export PIM_VERSION_DIR=$here
-# One data directory per version, on shared storage and in each node's RAM disk.
-data=$shared_repo/playground/Datasets/lowdim/$VERSION
-cache=/dev/shm/lowdim/$VERSION
 
 export NCCL_IB_HCA=${NCCL_IB_HCA:-^=mlx5_201} NCCL_ALGO=${NCCL_ALGO:-allreduce:tree}
 export NCCL_PROTO=${NCCL_PROTO:-Simple} NCCL_MIN_NCHANNELS=${NCCL_MIN_NCHANNELS:-8}
 export TORCH_NCCL_ASYNC_ERROR_HANDLING=1 CUDA_HOME=/usr/local/cuda-12.6
-export PYTHONPATH="$PWD:${PYTHONPATH:-}" OMP_NUM_THREADS=4 WANDB_MODE=disabled
-export TOKENIZERS_PARALLELISM=false TORCHDYNAMO_DISABLE=1 NO_ALBUMENTATIONS_UPDATE=1
+export PYTHONPATH="$PWD:${PYTHONPATH:-}" OMP_NUM_THREADS=4
+export TOKENIZERS_PARALLELISM=false NO_ALBUMENTATIONS_UPDATE=1
+# Keep the local Projector / RoPE compiler pools bounded across all GPU ranks.
+export TORCHINDUCTOR_COMPILE_THREADS=${TORCHINDUCTOR_COMPILE_THREADS:-2}
+export TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR:-$PIM_RUNTIME_ROOT/cache/inductor}
+export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$PIM_RUNTIME_ROOT/cache/triton}
 export OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-1} MKL_NUM_THREADS=${MKL_NUM_THREADS:-1} NUMEXPR_NUM_THREADS=${NUMEXPR_NUM_THREADS:-1}
 unset RANK WORLD_SIZE LOCAL_RANK
 
-run_id=${RUN_NAME:-$VERSION}
-run_root=$shared_repo/playground/Checkpoints
-output=$run_root/$run_id
-
 echo "node $rank/$nodes, $gpus GPUs, master $master:$port, version $VERSION, run $output"
-# A run directory that was already used would let nodes act on the old run's markers.
-if [[ -e $output/train_node$rank.log ]] || { (( rank == 0 )) && [[ -e $output ]]; }; then
-    echo "Run directory already used: $output (delete it or set RUN_NAME)" >&2
-    exit 2
-fi
 # Nodes coordinate through marker files in the run directory. A failing node leaves .failed_node<rank>
 # so the others stop instead of waiting; the 12 h timeout only covers a node that was killed outright.
 trap '[[ -d $output ]] && touch "$output/.failed_node$rank"' ERR
-wait_for() {
-    SECONDS=0
-    local file
-    for file; do
-        until [[ -e $file ]]; do
-            if compgen -G "$output/.failed_node*" >/dev/null; then
-                echo "Another node failed during setup: $(cd "$output" && ls .failed_node*)" >&2
-                exit 1
-            fi
-            (( SECONDS < 43200 )) || { echo "Timed out waiting for $file" >&2; exit 1; }
-            sleep 5
-        done
-    done
-}
-work=$output/data_build
-data_step() { "$python" -m starVLA.dataloader.v00_eef_lerobot "$@" --config-yaml "$config" --data-root-dir "$data" --work-dir "$work"; }
-
-# The data version is regenerated from the sources on every launch (sources can change in place),
-# split over all nodes and all CPUs of each node. Files whose content is unchanged are not rewritten,
-# so each node then copies only what actually changed into its RAM disk.
 if (( rank == 0 )); then
     mkdir -p "$run_root"
     mkdir "$output"
-    cp "$script" "$output/"
-    data_step plan "$@"
-else
-    wait_for "$work/plan.json"
-fi
-data_step build --shard "$rank" --num-shards "$nodes"
-if (( rank == 0 )); then
-    wait_for $(for ((r = 0; r < nodes; r++)); do echo "$work/node$r.pkl"; done)
-    data_step finalize --num-shards "$nodes"
-    rm -rf "$work"
+    cp "$script" "$data/prepared.json" "$output/"
     touch "$output/.data_ready"
 else
-    wait_for "$output/.data_ready"
+    SECONDS=0
+    until [[ -e $output/.data_ready ]]; do
+        if compgen -G "$output/.failed_node*" >/dev/null; then
+            echo "Another node failed during setup: $(cd "$output" && ls .failed_node*)" >&2
+            exit 1
+        fi
+        (( SECONDS < 43200 )) || { echo "Timed out waiting for $output/.data_ready" >&2; exit 1; }
+        sleep 5
+    done
+    cmp "$output/prepared.json" "$data/prepared.json"
 fi
-python3 "$here/stage_lowdim.py" "$data" "$cache"
+"$python" "$here/stage_lowdim.py" "$data" "$cache"
+exec 8<&-
 
 log=$output/train_node$rank.log
 (set -C; : > "$log")

@@ -142,6 +142,58 @@ def test_exhausted_sources_fill_from_enabled_validation_only_data():
     assert sorted(si for si, *_ in select_validation_samples(mixture, 4096)) == [0, 0, 1, 1, 1]
 
 
+def test_cleaned_segments_keep_original_frames_and_exclude_validation_from_histograms(mixture, tmp_path):
+    from starVLA.dataloader.pim_validation import select_validation_samples
+
+    cfg, original = mixture
+    source = cfg.sources[1]  # next-state targets cannot cross the end of a retained segment
+    held = set(original.sources[1]['subsets'][0]['validation_episodes'])
+    cfg.sources = [source]
+    cfg.sampling = 'weighted_without_replacement'
+    cfg.stats_episodes_per_subset = 'all'
+    cfg.stats_quantile_method = 'histogram'
+    root = Path(source.path)
+    cleaning = tmp_path / 'clean'
+    (cleaning / 'training_index').mkdir(parents=True)
+    cfg.sources[0].segments_dir = str(cleaning)
+    mappings, segments = [], []
+    train_frames, validation_frames = set(), set()
+    for i in range(48):
+        episode, length = 3 * i + 7, 3 + i % 4
+        mappings.append(dict(global_episode_index=i, local_episode_index=episode,
+                             source_frames=length, data_path='./data/rows.parquet'))
+        frames = validation_frames if episode in held else train_frames
+        for start, stop in ([(0, 2), (3, length)] if length >= 5 else [(0, length)]):
+            segments.append(dict(episode_index=i, frame_start=start, frame_stop=stop))
+            frames.update((episode, frame) for frame in range(start, stop - 1))
+    pd.DataFrame(mappings).to_parquet(cleaning / 'source_episode_map.parquet')
+    pd.DataFrame(segments).to_parquet(cleaning / 'training_index/segments.parquet')
+    data = root / 'data/rows.parquet'
+    rows = pd.read_parquet(data)
+    rows.loc[rows.episode_index.isin(held), pim.field('action', 'right', 'gripper')] = 1e8
+    rows.to_parquet(data, index=False)
+    index = prepare(cfg, tmp_path / 'histogram', 1)
+    train = pim.V00EEFMixture(cfg)
+    assert train.stats['action']['max'][19] == 1
+    assert index['validation_episode_count'] == len(held)
+    assert len(train.frame_order.orders[0]) == len(train_frames)
+    samples = [train[i] for i in range(len(train_frames))]
+    assert {(s['episode_index'], s['frame_index']) for s in samples} == train_frames
+    manifest = select_validation_samples(train, 4096)
+    assert len(manifest) == len(validation_frames)
+    assert {(episode, frame) for _, _, episode, frame in manifest} == validation_frames
+    for ref in manifest:
+        sample = train.validation_sample(*ref)
+        assert (sample['episode_index'], sample['frame_index']) == ref[2:]
+    # A bad timestamp in a later segment must exclude that original frame only.
+    ref = next(row for row in manifest if row[3] == 3)
+    (video, start), = train.validation_video_segments(*ref[:3])
+    stat = video.stat()
+    stamp = start + ref[3] / 8
+    train.video_reader.files[str(video)] = dict(size=stat.st_size, mtime_ns=stat.st_mtime_ns, ranges=[[stamp, stamp]])
+    assert set(select_validation_samples(train, 4096)) == set(manifest) - {ref}
+
+
 def test_manifest_loader_shards_without_padding_and_reuses_saved_rows(mixture, tmp_path):
     from starVLA.dataloader import build_pim_validation_dataloader
 

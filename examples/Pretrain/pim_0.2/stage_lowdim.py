@@ -1,72 +1,72 @@
 """Mirror a finalized PIM lowdim version to node-local storage, copying only missing or changed files.
 
-rsync compares size + mtime, so an empty destination gets everything, a partial one gets the rest
-and a complete one gets nothing. Files are renamed into place only when fully copied, so a killed
-copy resumes where it stopped. Video paths stay on shared storage. When the node is short of space,
-other versions' copies next to this one are deleted, least recently used first.
+Reuse local files if their size and checksum match the prepared version. Verify new
+copies before publishing COMPLETE. Video paths stay on shared storage.
 """
-import hashlib
+import os
 import json
 import shutil
 import subprocess
 import sys
 from pathlib import Path
+from concurrent.futures import ThreadPoolExecutor
 
-CONTROLS = ('index.json', 'dataset_statistics.json', 'lowdim/COMPLETE')
+from compute_norm_stats import MANIFEST, CONTROLS, lowdim_files, sha256
+
 STREAMS = 4  # parallel rsync processes for the bulk copy
 RESERVE = 1024**3
 
 
-def rsync(source, dest):
-    return subprocess.Popen(['rsync', '-a', '--files-from=-', f'{source}/', f'{dest}/'],
-                            stdin=subprocess.PIPE, text=True)
-
-
 def stage(source, dest):
     source = source.resolve(strict=True)
+    if source == dest.resolve():
+        sys.exit('stage_lowdim: source and local destination must differ')
+    manifest = json.loads((source / MANIFEST).read_text())
     index = json.loads((source / 'index.json').read_text())
     marker = json.loads((source / 'lowdim/COMPLETE').read_text())
     if marker['fingerprint'] != index['fingerprint']:
-        sys.exit(f'stage_lowdim: {source} is not finalized for its index (the launcher writes it in its finalize step)')
-    # Same key as v00_eef_lerobot.lowdim_paths. Files of sub-datasets no longer in the index are not copied.
-    keys = [hashlib.sha1(m['root'].encode()).hexdigest()[:16] for s in index['sources'] for m in s['subsets']]
-    names = [f'lowdim/{k}{ext}' for k in keys for ext in ('.npy', '.episodes.npz')]
-    stamps = {n: (s.st_size, int(s.st_mtime)) for n in names for s in [(source / n).stat()]}
-    sizes = {n: stamp[0] for n, stamp in stamps.items()}
+        sys.exit(f'stage_lowdim: {source} is not finalized. Run compute_norm_stats.py')
+    files = manifest['files']
+    sizes = {str(p.relative_to(source)): files[p.name][0] for p in lowdim_files(source, index)}
     if sum(sizes.values()) != marker['bytes']:
         sys.exit(f'stage_lowdim: {source}/lowdim sizes differ from COMPLETE')
 
     dest.mkdir(parents=True, exist_ok=True)
 
-    def stale(name):  # rsync's quick check: size or mtime differs
+    def stale(name):
         local = dest / name
-        return not local.exists() or (local.stat().st_size, int(local.stat().st_mtime)) != stamps[name]
-    todo = [n for n in names if stale(n)]
-    missing = sum(sizes[n] for n in todo)
-    others = sorted((p for p in dest.parent.iterdir() if p.is_dir() and p != dest), key=lambda p: p.stat().st_mtime)
-    while missing + RESERVE > shutil.disk_usage(dest).free and others:
-        old = others.pop(0)
-        print(json.dumps(dict(status='evicting', path=str(old))), flush=True)
-        shutil.rmtree(old)
-    if missing + RESERVE > shutil.disk_usage(dest).free:
-        sys.exit(f'stage_lowdim: {missing:,} bytes to copy do not fit in {dest}')
-    dest.touch()  # recency for eviction
-    print(json.dumps(dict(status='copying', destination=str(dest), files=len(todo), bytes_to_copy=missing)), flush=True)
-    jobs = []
-    for chunk in (todo[i::STREAMS] for i in range(STREAMS)):
-        job = rsync(source, dest)
-        job.stdin.write('\n'.join(chunk) + '\n')
-        job.stdin.close()
-        jobs.append(job)
-    if any([job.wait() for job in jobs]):
-        sys.exit('stage_lowdim: rsync failed')
-    # Controls last: once the new COMPLETE is visible, every file it covers is in place.
-    controls = rsync(source, dest)
-    controls.communicate('\n'.join(CONTROLS) + '\n')
-    if controls.returncode or any((dest / n).stat().st_size != size for n, size in sizes.items()):
-        sys.exit('stage_lowdim: staged files differ from the source')
+        return (not local.is_file() or local.stat().st_size != sizes[name]
+                or sha256(local) != files[local.name][2])
+
+    def copy(paths):
+        subprocess.run(['rsync', '-aI', '--files-from=-', f'{source}/', f'{dest}/'],
+                       input='\n'.join(paths) + '\n', text=True, check=True)
+
+    complete = dest / 'lowdim/COMPLETE'
+    with ThreadPoolExecutor(STREAMS) as pool:
+        todo = [n for n, changed in zip(sizes, pool.map(stale, sizes)) if changed]
+        missing = sum(sizes[n] for n in todo)
+        if missing + RESERVE > shutil.disk_usage(dest).free:
+            sys.exit(f'stage_lowdim: {missing:,} bytes to copy do not fit in {dest}')
+        complete.unlink(missing_ok=True)
+        print(json.dumps(dict(status='copying', destination=str(dest), files=len(todo), bytes_to_copy=missing)), flush=True)
+        chunks = (todo[i::STREAMS] for i in range(min(STREAMS, len(todo))))
+        list(pool.map(copy, chunks))
+        if any(pool.map(stale, todo)):
+            sys.exit('stage_lowdim: copied file checksum mismatch. Check shared storage and run compute_norm_stats.py')
+
+    # CONTROLS ends with COMPLETE. Publish each file only after verifying its copy.
+    for name in CONTROLS:
+        path = dest / name
+        pending = path.with_name(f'.{path.name}.{os.getpid()}.tmp')
+        shutil.copyfile(source / name, pending)
+        if sha256(pending) != manifest['controls'][name]:
+            pending.unlink()
+            sys.exit(f'stage_lowdim: copied {name} checksum mismatch')
+        pending.replace(path)
     print(json.dumps(dict(status='ready', destination=str(dest), fingerprint=index['fingerprint'],
-                          subsets=len(keys), frames=index['total_frames'], copied_bytes=missing)), flush=True)
+                          subsets=sum(len(s["subsets"]) for s in index["sources"]),
+                          frames=index['total_frames'], copied_bytes=missing)), flush=True)
 
 
 if __name__ == '__main__':

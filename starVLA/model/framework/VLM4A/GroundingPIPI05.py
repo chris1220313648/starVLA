@@ -25,6 +25,7 @@ from starVLA.model.modules.vlm.GroundingPI import (
     GroundingPIInterface, PimBatchPrefix, groundingpi_action_prompt, groundingpi_task_prompt,
 )
 from starVLA.model.modules.action_model.fast_ActionHeader import Fast_Action_Tokenizer
+from starVLA.model.pim_infra import resolve_infra
 from starVLA.model.tools import FRAMEWORK_REGISTRY
 
 
@@ -43,6 +44,7 @@ class PI05PrefixExpert(baseframework):
     """PI05 block attention and action expert shared by the GroundingPI and Qwen3-VL prefixes."""
 
     def _init_action_expert(self, cfg, *, kv_only_final_layer):
+        self._pi05_infra = resolve_infra(self.config)
         text = self.language_model.config
         dims = GemmaDims(width=int(cfg.get('expert_width', 1024)), depth=text.num_hidden_layers,
                          mlp_dim=int(cfg.get('expert_mlp_dim', 4096)),
@@ -50,6 +52,7 @@ class PI05PrefixExpert(baseframework):
                          head_dim=text.head_dim, vocab_size=1)
         self.action_model = OpenPI05ActionHead(dims, action_dim=self.action_dim,
                                                action_horizon=self.action_horizon, max_state_dim=self.state_dim)
+        self.action_model.fp32_action_output = self._pi05_infra.action_out_tf32
         if self.continuous_state:
             self.action_model.state_encoder = nn.Sequential(
                 nn.Linear(self.state_dim, dims.width), nn.ReLU(), nn.Linear(dims.width, dims.width))
@@ -86,13 +89,18 @@ class PI05PrefixExpert(baseframework):
             if prefix.self_attn.head_dim != expert.self_attn.head_dim:
                 raise ValueError('Prefix/expert head dimensions do not match')
 
-    def _qkv(self, layer, hidden, cond, positions, *, prefix):
+    def _qkv(self, layer, hidden, cond, positions, *, prefix, bf16_compute=False):
         normalized, gate = _norm(layer.input_layernorm, hidden, cond)
         attn = layer.self_attn
         shape = (*hidden.shape[:-1], -1, attn.head_dim)
-        q = attn.q_proj(normalized.to(attn.q_proj.weight.dtype)).view(shape)
-        k = attn.k_proj(normalized.to(attn.k_proj.weight.dtype)).view(shape)
-        v = attn.v_proj(normalized.to(attn.v_proj.weight.dtype)).view(shape)
+        if bf16_compute:
+            q = attn.q_proj(normalized).view(shape)
+            k = attn.k_proj(normalized).view(shape)
+            v = attn.v_proj(normalized).view(shape)
+        else:
+            q = attn.q_proj(normalized.to(attn.q_proj.weight.dtype)).view(shape)
+            k = attn.k_proj(normalized.to(attn.k_proj.weight.dtype)).view(shape)
+            v = attn.v_proj(normalized.to(attn.v_proj.weight.dtype)).view(shape)
         if prefix:
             q, k = attn.q_norm(q), attn.k_norm(k)
         q, k = apply_rotary_pos_emb(q.transpose(1, 2), k.transpose(1, 2),
@@ -124,11 +132,22 @@ class PI05PrefixExpert(baseframework):
         return out.transpose(1, 2).flatten(2)
 
     @staticmethod
-    def _finish(layer, hidden, attended, gate, cond):
-        out = layer.self_attn.o_proj(attended.to(layer.self_attn.o_proj.weight.dtype))
+    def _finish(layer, hidden, attended, gate, cond, *, bf16_compute=False, prefix_indices=None):
+        if bf16_compute:
+            out = layer.self_attn.o_proj(attended)
+        else:
+            out = layer.self_attn.o_proj(attended.to(layer.self_attn.o_proj.weight.dtype))
         hidden = _gated_residual(hidden, out, gate)
         normalized, gate = _norm(layer.post_attention_layernorm, hidden, cond)
-        out = layer.mlp(normalized.to(layer.mlp.up_proj.weight.dtype))
+        if bf16_compute:
+            out = layer.mlp(normalized)
+        elif prefix_indices is not None and prefix_indices.numel() <= 0.9 * normalized.shape[0] * normalized.shape[1]:
+            # On H100, reusing the FA2 indices pays off from 10% padding.
+            flat = normalized.to(layer.mlp.up_proj.weight.dtype).flatten(0, 1)
+            valid_out = layer.mlp(flat.index_select(0, prefix_indices))
+            out = valid_out.new_zeros(flat.shape).index_copy_(0, prefix_indices, valid_out).view_as(normalized)
+        else:
+            out = layer.mlp(normalized.to(layer.mlp.up_proj.weight.dtype))
         return _gated_residual(hidden, out, gate)
 
     def _prefix_layer(self, index, prefix, mask, positions):
@@ -138,12 +157,19 @@ class PI05PrefixExpert(baseframework):
         q, k, v, gate = self._qkv(layer, prefix, None, positions, prefix=True)
         # Last prefix output is unused: actions read the pre-attention K/V.
         if index < len(self.language_model.layers) - 1:
-            prefix = self._finish(layer, prefix, self._attend(q, k, v, mask, causal=self.vlm_attention_mode == 'causal'), gate, None)
+            indices = mask.indices_k if self._pi05_infra.prefix_mlp_unpad and isinstance(mask, FlashMaskLayout) else None
+            attended = self._attend(q, k, v, mask, causal=self.vlm_attention_mode == 'causal')
+            prefix = self._finish(layer, prefix, attended, gate, None, prefix_indices=indices)
         return prefix, k, v
 
     def _action_layer(self, index, suffix, cond, positions, prefix_k, prefix_v, mask):
         layer = self.action_model.layers[index]
-        q, k, v, gate = self._qkv(layer, suffix, cond, positions, prefix=False)
+        # Autocast handles FP32 weights directly. Avoid BF16 -> FP32 -> BF16
+        # activations before each linear while retaining the non-AMP path.
+        bf16_compute = (self._pi05_infra.action_bf16 and self.training and suffix.is_cuda
+                        and torch.is_autocast_enabled("cuda")
+                        and torch.get_autocast_dtype("cuda") == torch.bfloat16)
+        q, k, v, gate = self._qkv(layer, suffix, cond, positions, prefix=False, bf16_compute=bf16_compute)
         k, v = torch.cat((prefix_k.to(k.dtype), k), dim=2), torch.cat((prefix_v.to(v.dtype), v), dim=2)
         if isinstance(mask, JointFlashMasks):
             valid = mask.action
@@ -152,7 +178,7 @@ class PI05PrefixExpert(baseframework):
         else:
             action_mask = torch.ones(suffix.shape[:2], dtype=torch.bool, device=mask.device)
             valid = torch.cat((mask, action_mask), dim=1)
-        return self._finish(layer, suffix, self._attend(q, k, v, valid), gate, cond)
+        return self._finish(layer, suffix, self._attend(q, k, v, valid), gate, cond, bf16_compute=bf16_compute)
 
     def _continuous_state(self, examples):
         if not self.continuous_state:

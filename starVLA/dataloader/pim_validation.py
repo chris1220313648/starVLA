@@ -10,7 +10,7 @@ import torch.distributed as dist
 from torch.utils.data import DataLoader, Dataset
 
 
-def _valid_ranges(mixture, si, ji, episode, length, verified_files):
+def _valid_ranges(mixture, si, ji, episode, length, verified_files, offset=0):
     """Half-open frame ranges after removing bad timestamps from any camera."""
     fps = mixture.sources[si]['subsets'][ji]['fps']
     frames = range(length)
@@ -26,11 +26,11 @@ def _valid_ranges(mixture, si, ji, episode, length, verified_files):
             continue
 
         def timestamp(frame):
-            return start + frame / fps
+            return start + (offset + frame) / fps
 
         last = timestamp(length - 1)
         for low, high in rule['ranges']:
-            if high < start or low > last:
+            if high < timestamp(0) or low > last:
                 continue
             # Use the reader's timestamp arithmetic at inclusive endpoints.
             left = bisect_left(frames, low, key=timestamp)
@@ -84,12 +84,17 @@ def select_validation_samples(mixture, count):
             continue
         for ji, meta in enumerate(source['subsets']):
             check_video = Path(meta['root']) in affected_roots
-            for episode, length in zip(meta['validation_episodes'], meta['validation_episode_lengths'], strict=True):
-                ranges = (_valid_ranges(mixture, si, ji, episode, length, verified_files)
+            offsets = meta.get('validation_frame_offsets')
+            segments = zip(meta['validation_episodes'], meta['validation_episode_lengths'], strict=True)
+            for row, (episode, length) in enumerate(segments):
+                if not length:
+                    continue
+                offset = offsets[row] if offsets else 0
+                ranges = (_valid_ranges(mixture, si, ji, episode, length, verified_files, offset)
                           if check_video else [(0, length)])
                 for start, stop in ranges:
                     if stop > start:
-                        spans.append((ji, episode, start))
+                        spans.append((ji, episode, offset + start))
                         ends.append((ends[-1] if ends else 0) + stop - start)
 
     capacities = [ends[-1] if ends else 0 for ends in source_ends]

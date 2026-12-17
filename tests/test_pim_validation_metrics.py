@@ -86,22 +86,22 @@ def test_distributed_uneven_manifest_and_empty_rank(tmp_path):
 def test_resumed_optimizer_step_runs_held_out_validation_and_logs(tmp_path, monkeypatch):
     monkeypatch.setenv("STARVLA_DISABLE_DEEPSPEED", "1")
     from starVLA.training.train_starvla import VLATrainer
+    from starVLA.training.trainer_utils.experiment_logger import ExperimentLogger
 
     monkeypatch.setattr(torch.cuda, "max_memory_reserved", lambda device: 0)
     monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: SimpleNamespace(total_memory=100))
 
     def run(start_step, stop_step):
-        trainer = VLATrainer.__new__(VLATrainer)
-        trainer.config = OmegaConf.create(dict(output_dir=str(tmp_path), datasets=dict(vla_data={}), trainer=dict(
+        config = OmegaConf.create(dict(output_dir=str(tmp_path), datasets=dict(vla_data={}), trainer=dict(
             max_train_steps=stop_step, eval_interval=2, logging_frequency=10, save_interval=10)))
-        trainer.accelerator = SimpleNamespace(sync_gradients=False, is_main_process=True, is_local_main_process=False,
-                                              device=torch.device("cpu"))
-        trainer.model = Policy()
-        trainer.validation_dataloader = DataLoader(examples(), batch_size=2, collate_fn=list)
-        trainer.vla_train_dataloader = list(range(10))
+        accelerator = SimpleNamespace(sync_gradients=False, is_main_process=True, is_local_main_process=False,
+                                      device=torch.device("cpu"), num_processes=1, gradient_accumulation_steps=2)
+        trainer = VLATrainer(
+            config, Policy(), DataLoader(range(10), batch_size=1), SimpleNamespace(param_groups=[]),
+            None, accelerator, validation_dataloader=DataLoader(examples(), batch_size=2, collate_fn=list),
+        )
+        trainer.experiment_logger = ExperimentLogger(config, accelerator)
         trainer.completed_steps = start_step
-        trainer.optimizer = SimpleNamespace(param_groups=[])
-        trainer.lr_scheduler = SimpleNamespace(get_last_lr=lambda: [])
         trainer._log_training_config = Mock()
         trainer._finalize_training = Mock()
         trainer._get_next_batch = Mock(return_value=[])
@@ -118,5 +118,6 @@ def test_resumed_optimizer_step_runs_held_out_validation_and_logs(tmp_path, monk
     run(4, 6)
     records = [json.loads(line) for line in (tmp_path / "metrics.jsonl").read_text().splitlines()]
     assert [record["step"] for record in records] == [2, 4, 6]
+    assert all(record["global_batch_size"] == 2 for record in records)
     assert all(record["val/samples"] == 3 for record in records)
     assert all(record["timing/validation"] > 0 and record["timing/optimizer_step"] > 0 for record in records)

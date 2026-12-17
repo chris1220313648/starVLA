@@ -8,6 +8,9 @@ wheels
 results
 experiments
 wandb
+swanlog
+.swanlab
+.swanlab_api_key
 tf-logs
 **/__pycache__
 *.pyc

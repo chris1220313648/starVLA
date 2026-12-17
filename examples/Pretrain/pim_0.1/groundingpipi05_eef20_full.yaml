@@ -14,6 +14,14 @@ framework:
   name: GroundingPIPI05
   vlm_attention_mode: causal
   reuse_pim_attention_mask: true
+  infra:
+    enabled: true
+    action_bf16: true
+    action_out_tf32: true
+    prefix_mlp_unpad: true
+    uint8_processor: true
+    projector: original  # merged is experimental (vision gradient drift in the 32-GPU check)
+    vision_rope: compile
   qwenvl:
     backbone: groundingpi
     base_vlm: playground/Pretrained_models/GroundingPI-nano-base-stage3
@@ -34,8 +42,8 @@ datasets:
     data_root_dir: null  # set by the launcher: this version's data copy in the node's /dev/shm
     data_mix: v00_eef20
     stats_key: v00_eef20
-    # P(source) is proportional to weight * frames: all 1.0 = proportional to frame counts.
-    # Inside a source, sub-datasets are drawn proportional to frames, then one frame uniformly.
+    # Allocate global batch slots by weight * valid frames. Shuffle each source without replacement.
+    sampling: weighted_without_replacement
     # Sub-datasets are every directory with meta/info.json (metadata_audit/ copies are skipped).
     # cameras: composite slots head/left/right -> ordered video-key candidates (missing -> black).
     # Single-arm sources (right arm only) get a zero-filled, loss-masked left arm.
