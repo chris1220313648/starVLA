@@ -9,14 +9,16 @@ import json
 from pathlib import Path
 import random
 import re
+from tempfile import TemporaryFile
 
 import numpy as np
 import pandas as pd
 from PIL import Image, ImageEnhance
 from torch.utils.data import Dataset
 
-from examples.simBenchmarks.Robotwin.robotwin_eef import EPS, ROTATION_DIMS, compose_image, image_frame_indices, normalize
+from examples.simBenchmarks.Robotwin.robotwin_eef import pim_ode_start, EPS, ROTATION_DIMS, compose_image, image_frame_indices, normalize
 from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_dataset import write_json
+from starVLA.dataloader import v00_eef_lerobot as pim
 
 CAMERAS = ('cam_high', 'cam_left_wrist', 'cam_right_wrist')
 DEFAULT_DATASET = Path('/share/project/robot-rfm/robot-processed-data/lerobot_v3_data/robotwin2.0_EEF20_Lerobotv3')
@@ -286,7 +288,7 @@ def source_fingerprint(root, cot_root, image_input_mode='composite', instruction
     return digest.hexdigest()
 
 
-def _index_split(root, sources, instruction_source, rows, moments, vectors):
+def _index_split(root, sources, instruction_source, rows, moments, vectors, relative_file):
     info = json.loads((root / 'meta/info.json').read_text())
     if info['codebase_version'] != 'v3.0' or info['fps'] != 50:
         raise ValueError('Expected EEF LeRobot v3 at 50 FPS')
@@ -318,10 +320,17 @@ def _index_split(root, sources, instruction_source, rows, moments, vectors):
             if value.shape != (n, 20) or not np.isfinite(value).all():
                 raise ValueError(f'Invalid {column}: episode {eid}')
             values[key] = value
-            moments[key].append((n, value.min(0), value.max(0), value.sum(0), np.square(value).sum(0)))
         np.testing.assert_allclose(values['action'][:-1], values['state'][1:], atol=1e-6)
         if samples < n:
             np.testing.assert_allclose(values['action'][-1], values['state'][-1], atol=1e-6)
+        for key, value in values.items():
+            if relative_file is not None:
+                value = value[:samples]
+                if key == 'action':
+                    value = pim.action_targets(values['state'][:samples], value, np.ones(samples, dtype=bool),
+                                               pim.ARMS, 'state_rel_so3', 32)
+                    value.astype(np.float32).tofile(relative_file)
+            moments[key].append((len(value), value.min(0), value.max(0), value.sum(0), np.square(value).sum(0)))
         videos = {}
         for cam in CAMERAS:
             key = 'observation.images.' + cam
@@ -346,12 +355,16 @@ def _index_split(root, sources, instruction_source, rows, moments, vectors):
         raise ValueError(f'EEF total frame count mismatch: {root}')
 
 
-def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite', instruction_source='default', cot_profile='groundingpi_target_only', include_random=False):
+def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite', instruction_source='default',
+            cot_profile='groundingpi_target_only', include_random=False, action_representation='abs'):
+    if action_representation not in pim.ACTION_REPRESENTATIONS:
+        raise ValueError(f'Unsupported action_representation: {action_representation}')
+    relative = action_representation == 'state_rel_so3'
     if cot_profile not in COT_PROFILES or (cot_profile == 'groundingpi_extended' and (cot_root is None or image_input_mode != 'composite')):
         raise ValueError('Extended CoT requires annotations and composite images; unsupported CoT profile or input mode')
     if instruction_source not in ('default', 'seen'):
         raise ValueError(f'Unsupported instruction_source: {instruction_source}')
-    if image_input_mode not in ('composite', 'separate'):
+    if image_input_mode not in ('composite', 'separate', 'multi_view'):
         raise ValueError(f'Unsupported image_input_mode: {image_input_mode}')
     if include_random and cot_root is not None:
         raise ValueError('Randomized EEF episodes have no source-aligned CoT annotations')
@@ -369,6 +382,7 @@ def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite
         fingerprints.append(source_fingerprint(root, cot_root, image_input_mode, paths, cot_profile))
         splits[root] = sources
     fingerprint = hashlib.sha256(''.join(fingerprints).encode()).hexdigest() if include_random else fingerprints[0]
+    cache_vectors = include_random or relative
     cache.mkdir(parents=True, exist_ok=True)
     with (cache / 'prepare.lock').open('w') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -376,12 +390,14 @@ def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite
         vector_path = cache / 'state_action.f32'
         if index_path.exists():
             saved = json.loads(index_path.read_text())
-            if saved.get('source_fingerprint') != fingerprint:
+            if (saved.get('source_fingerprint') != fingerprint
+                    or saved.get('action_representation', 'abs') != action_representation
+                    or saved.get('image_input_mode', 'composite') != image_input_mode):
                 raise ValueError('EEF/CoT source changed; choose a new cache directory')
             if not (cache / 'dataset_statistics.json').is_file():
                 raise ValueError('Missing EEF statistics; choose a new cache directory')
-            if include_random and vector_path.stat().st_size != saved['total_frames'] * 2 * 20 * 4:
-                raise ValueError('Invalid mixed EEF state/action cache size')
+            if cache_vectors and vector_path.stat().st_size != saved['total_frames'] * 2 * 20 * 4:
+                raise ValueError('Invalid EEF state/action cache size')
             return saved
         cot = CoTAnnotations(cot_root, splits[roots[0]], image_input_mode, cot_profile) if cot_root is not None else None
         cot_eligible = cot.validate() if cot is not None else 0
@@ -389,10 +405,17 @@ def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite
         # Shuffled batches span many large parquet shards. Share a read-only float32
         # state/action table across workers, in the same episode order as the index.
         temporary = vector_path.with_suffix('.tmp')
-        with (temporary.open('wb') if include_random else nullcontext(None)) as vectors:
-            for root, sources in splits.items():
-                _index_split(root, sources, instruction_source, rows, moments, vectors)
-        if include_random:
+        with (TemporaryFile(dir=cache) if relative else nullcontext(None)) as relative_file:
+            with (temporary.open('wb') if cache_vectors else nullcontext(None)) as vectors:
+                for root, sources in splits.items():
+                    _index_split(root, sources, instruction_source, rows, moments, vectors, relative_file)
+            if relative:
+                # Exact equal-weight PIM quantiles over valid chunk targets. Process one column at a time.
+                targets = np.memmap(relative_file, dtype=np.float32, mode='r').reshape(-1, 20)
+                q01, q99 = np.array([np.quantile(col, [0.01, 0.99], method='interpolated_inverted_cdf')
+                                     for col in targets.T]).T
+                del targets
+        if cache_vectors:
             temporary.replace(vector_path)
         stats = {}
         for key, items in moments.items():
@@ -400,9 +423,15 @@ def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite
             mean = sum(v[3] for v in items) / count
             stat = dict(min=np.min([v[1] for v in items], axis=0), max=np.max([v[2] for v in items], axis=0),
                         mean=mean, std=np.sqrt(np.maximum(sum(v[4] for v in items) / count - mean**2, 0)))
-            for name, value in (('min', -1), ('max', 1), ('mean', 0), ('std', 1)):
-                stat[name][ROTATION_DIMS] = value
+            if relative and key == 'action':
+                stat.update(q01=q01, q99=q99)
+            if not relative:
+                for name, value in (('min', -1), ('max', 1), ('mean', 0), ('std', 1)):
+                    stat[name][ROTATION_DIMS] = value
             stats[key] = {name: value.tolist() for name, value in stat.items()}
+            if relative:
+                dims = pim.XYZ_DIMS + ROTATION_DIMS if key == 'action' else []
+                stats[key].update(pim.norm_bounds(stat, dims))
         total_frames = sum(row['length'] for row in rows)
         image_hw = [384, 320] if image_input_mode == 'composite' else [240, 320]
         result = dict(source=str(base if include_random else roots[0]), source_fingerprint=fingerprint, episodes=rows, total_frames=total_frames,
@@ -411,7 +440,12 @@ def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite
                       cot_episode_mapping=cot.mapping if cot else {}, cot_eligible_frames=cot_eligible,
                       cot_coordinate_frame=(('composite_320x384_v1' if image_input_mode == 'composite' else 'head_camera_320x240_v1') if cot else None),
                       image_input_mode=image_input_mode, instruction_source=instruction_source)
-        if include_random:
+        if relative:
+            result['action_representation'] = action_representation
+            stats['action_representation'] = action_representation
+        if image_input_mode == 'multi_view':
+            del result['image_hw']  # Each view is resized by aspect ratio.
+        if cache_vectors:
             result['source_splits'] = [root.name for root in roots]
             result['state_action_file'] = vector_path.name
         if cot_profile != 'groundingpi_target_only':
@@ -428,8 +462,14 @@ class RobotwinEEFLeRobotDataset(Dataset):
         self.episodes = self.index['episodes']
         self.fps = float(self.index.get('fps', 50))
         self.stats_key = self.index.get('stats_key', 'robotwin_eef')
+        self.action_representation = getattr(data_cfg, 'action_representation', 'abs')
+        if self.action_representation != self.index.get('action_representation', 'abs'):
+            raise ValueError('Dataset config and prepared action_representation disagree')
         if self.fps <= 0 or not np.isfinite(self.fps) or float(getattr(data_cfg, 'fps', self.fps)) != self.fps:
             raise ValueError('Dataset FPS must match the prepared index')
+        self.ode_start = bool(getattr(data_cfg, "ode_start", False))
+        if self.ode_start and self.action_representation != "state_rel_so3":
+            raise ValueError("ODE start requires chunk-relative PIM actions")
         self.vectors = None
         if bool(getattr(data_cfg, 'include_random', False)) != ('random' in self.index.get('source_splits', [])):
             raise ValueError('Dataset config and prepared EEF source splits disagree')
@@ -511,7 +551,9 @@ class RobotwinEEFLeRobotDataset(Dataset):
                    for cam in CAMERAS}
         frames = {step: [Image.fromarray(decoded[cam][i]) for cam in CAMERAS]
                   for i, step in enumerate(unique)}
-        if self.image_input_mode == 'separate':
+        if self.image_input_mode == 'multi_view':
+            image_sample = [pim.resize_to_grid(image.convert('RGB')) for image in frames[frame]]
+        elif self.image_input_mode == 'separate':
             image_sample = [image.convert('RGB').resize((320, 240), Image.Resampling.BILINEAR)
                             for image in frames[frame]]
         else:
@@ -521,14 +563,29 @@ class RobotwinEEFLeRobotDataset(Dataset):
             for enhance in (ImageEnhance.Brightness, ImageEnhance.Contrast, ImageEnhance.Color):
                 factor = random.uniform(1-self.color_jitter, 1+self.color_jitter)
                 image_sample = [enhance(image).enhance(factor) for image in image_sample]
+        reference = np.asarray(actions[frame-1] if frame else states[frame]) if self.ode_start else None
         positions = frame + np.arange(32)
         samples = ep.get('sample_length', ep['length']-1)
         valid = positions < samples
         actions = np.stack(actions[np.minimum(positions, samples-1)])
         stats = self.stats[self.stats_key]
-        result = dict(image=image_sample, state=normalize(states[frame][None], stats['state']),
-                      action=normalize(actions, stats['action']), action_mask=valid, lang=ep['instruction'],
+        state = np.asarray(states[frame])[None]
+        if self.action_representation == 'state_rel_so3':
+            # Match the float64 reference rotation used to fit the quantiles, including stationary arms.
+            actions = pim.abs_to_state_rel_so3(actions, state.astype(np.float64), pim.ARMS)
+            actions = pim.normalize(actions, stats['action'])
+            actions[~valid] = 0
+            state = pim.normalize(state, stats['state'])
+        else:
+            actions = normalize(actions, stats['action'])
+            state = normalize(state, stats['state'])
+        result = dict(image=image_sample, state=state, action=actions, action_mask=valid, lang=ep['instruction'],
                       episode_index=ep['episode_index'], frame_index=frame)
+        if self.ode_start:
+            result['ode_start'] = pim_ode_start(reference, states[frame], stats['action'])
+        if self.image_input_mode == 'multi_view':
+            result['image_labels'] = [pim.DEFAULT_IMAGE_LABEL_FORMAT.format(index=i, view=pim.VIEW_LABELS[view])
+                                      for i, view in enumerate(pim.VIEWS, 1)]
         if self.cot is not None:
             result.update(self.cot.sample(ep['episode_index'], frame))
         if self.instruction_source == 'seen':

@@ -1,0 +1,63 @@
+run_id: pim_0_0_robotwin_clean
+run_root_dir: playground/Checkpoints
+seed: 42
+is_debug: false
+wandb_project: groundingpi
+wandb_entity: null
+version_id: '0.21'
+framework:
+  name: GroundingPIPI05
+  vlm_attention_mode: causal
+  reuse_pim_attention_mask: true
+  qwenvl:
+    backbone: groundingpi
+    base_vlm: playground/Pretrained_models/GroundingPI-nano-base-stage3
+    attn_implementation: flash_attention_2
+    enable_gradient_checkpointing: true
+    vit_gradient_checkpointing: true
+  action_model:
+    action_dim: 20
+    state_dim: 20
+    action_horizon: 32
+    expert_width: 1024
+    expert_mlp_dim: 4096
+    num_inference_steps: 10
+    state_representation: continuous_expert_token
+datasets:
+  vla_data:
+    dataset_py: robotwin_eef_lerobot
+    dataset_root: /share/project/robot-rfm/robot-processed-data/lerobot_v3_data/robotwin2.0_EEF20_RGB_Lerobotv3
+    data_root_dir: playground/Datasets/robotwin_clean_pim_0_0_h32_v1
+    data_mix: groundingpi_pi05_robotwin_eef_clean
+    action_representation: state_rel_so3
+    include_state: true
+    normalize_state_on_server: true
+    quaternion_order: wxyz
+    include_random: false
+    instruction_source: default
+    image_input_mode: multi_view
+    image_layout: picture_n_views_head_left_right
+    preprocess_pim_multiview: true
+    per_device_batch_size: 16
+    num_workers: 2
+trainer:
+  pretrained_checkpoint: playground/Checkpoints/pim_0.0_final_model_copy/pytorch_model.pt
+  verify_pretrained_action_model: true
+  is_resume: false
+  reload_modules: null
+  max_train_steps: 50000
+  num_warmup_steps: 500
+  health_check_interval: 100
+  save_interval: 1000
+  eval_interval: 1000000000
+  learning_rate: {base: 1.0e-5, qwen_vl_interface: 1.0e-5, action_model: 1.0e-4}
+  freeze_modules: ''
+  loss_scale: {vla: 1.0, vlm: 0.0}
+  gradient_accumulation_steps: 1
+  gradient_checkpointing: true
+  lr_scheduler_type: cosine
+  scheduler_specific_kwargs: {}
+  gradient_clipping: 1.0
+  optimizer: {name: AdamW, betas: [0.9, 0.95], eps: 1.0e-8, weight_decay: 0.0}
+  weight_decay: 0.0
+  logging_frequency: 10

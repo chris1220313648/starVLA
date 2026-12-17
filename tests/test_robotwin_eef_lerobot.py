@@ -214,6 +214,61 @@ def test_loading_alignment_padding_images_and_optional_cot(sources):
     with pytest.raises(IndexError):dataset[len(dataset)]
 
 
+def test_pim_clean_chunk_stats_and_views(sources):
+    from scipy.spatial.transform import Rotation
+
+    root, _, cache = sources
+    path = next((root/'clean/data').rglob('*.parquet'))
+    table = pd.read_parquet(path)
+    chunks = []
+    for _, episode in table.groupby('episode_index'):
+        states = np.stack(episode['observation.state'])
+        steps = np.arange(len(states))
+        rotations = {}
+        for arm in (0, 10):
+            angles = np.column_stack((15 + arm + 13*steps, -20 + 17*steps, 30 - 8*steps))
+            if arm == 10:
+                angles[:] = angles[0]  # A stationary wrist still has a non-identity world rotation.
+            rotations[arm] = Rotation.from_euler('xyz', angles, degrees=True).as_matrix()
+            states[:, arm+3:arm+9] = rotations[arm][:, :, :2].transpose(0, 2, 1).reshape(-1, 6)
+            states[:, arm+9] = steps / len(states)
+        actions = states[np.minimum(steps+1, len(states)-1)]
+        for frame, row in enumerate(episode.index):
+            table.at[row, 'observation.state'] = states[frame]
+            table.at[row, 'action'] = actions[frame]
+        # The fixture retains its terminal observation; only n-1 transitions are valid.
+        for start in steps[:-1]:
+            chunk = actions[start:-1].copy()
+            for arm, matrices in rotations.items():
+                chunk[:, arm:arm+3] -= states[start, arm:arm+3]
+                delta = matrices[start+1:] @ matrices[start].T
+                chunk[:, arm+3:arm+9] = delta[:, :, :2].transpose(0, 2, 1).reshape(-1, 6)
+            chunks.append(chunk)
+    table.to_parquet(path, index=False)
+    cfg = SimpleNamespace(data_root_dir=cache, image_input_mode='multi_view', action_representation='state_rel_so3')
+    prepare(root, cache, image_input_mode=cfg.image_input_mode, action_representation=cfg.action_representation)
+    data = RobotwinEEFLeRobotDataset(cfg, training=False)
+    stat = data.stats['robotwin_eef']['action']
+    raw = np.concatenate(chunks)
+    bounds = np.quantile(raw, [.01, .99], axis=0, method='interpolated_inverted_cdf')
+    np.testing.assert_allclose([stat['q01'], stat['q99']], bounds, atol=1e-6)
+    bounds[:, [9, 19]] = [raw.min(0)[[9, 19]], raw.max(0)[[9, 19]]]
+    clip = np.full(20, 2)
+    clip[[9, 19]] = 1
+    for i, chunk in enumerate(chunks):
+        sample = data[i]
+        scaled = 2 * (chunk - bounds[0]) / np.maximum(bounds[1] - bounds[0], 1e-6) - 1
+        np.testing.assert_allclose(sample['action'][:len(chunk)], np.clip(scaled, -clip, clip), atol=2e-5)
+        np.testing.assert_array_equal(sample['action_mask'], np.arange(32) < len(chunk))
+        assert not sample['action'][len(chunk):].any()
+    assert sample['image_labels'] == ['Picture 1 (Head View): ', 'Picture 2 (Left-Wrist View): ',
+                                      'Picture 3 (Right-Wrist View): ']
+    assert [np.asarray(im).mean(axis=(0, 1)).argmax() for im in sample['image']] == [0, 1, 2]
+    assert all(all(v % 28 == 0 for v in im.size) and im.width * im.height <= 50176 for im in sample['image'])
+    with pytest.raises(ValueError, match='source changed'):
+        prepare(root, cache)
+
+
 def test_seen_sampling_survives_cot_attachment_and_is_reproducible(sources, monkeypatch):
     root, cot, cache = sources
     index = prepare(root, cache, cot, instruction_source='seen')

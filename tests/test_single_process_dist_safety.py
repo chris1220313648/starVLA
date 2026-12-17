@@ -12,6 +12,24 @@ from starVLA.training.trainer_utils.trainer_tools import TrainerUtils
 
 
 class SingleProcessDistSafetyTest(unittest.TestCase):
+    def test_verified_full_checkpoint_requires_pretrained_expert(self):
+        model = nn.Module()
+        model.action_model = nn.Linear(2, 3)
+        model.backbone = nn.Linear(2, 2)
+        original = {k: v.clone() for k, v in model.state_dict().items()}
+        with tempfile.NamedTemporaryFile(suffix=".pt") as checkpoint:
+            torch.save(original, checkpoint.name)
+            model.action_model.reset_parameters()
+            TrainerUtils.load_pretrained_backbones(model, checkpoint.name, verify_action_model=True)
+            for name, tensor in model.state_dict().items():
+                self.assertTrue(torch.equal(tensor, original[name]))
+            with self.assertRaisesRegex(ValueError, "full pretrained checkpoint"):
+                TrainerUtils.load_pretrained_backbones(model, checkpoint.name, "backbone", verify_action_model=True)
+            del original["action_model.weight"]
+            torch.save(original, checkpoint.name)
+            with self.assertRaisesRegex(RuntimeError, r"action_model\.weight"):
+                TrainerUtils.load_pretrained_backbones(model, checkpoint.name, verify_action_model=True)
+
     def test_trainer_utils_safe_without_process_group(self):
         self.assertFalse(dist.is_initialized())
 

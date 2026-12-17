@@ -418,3 +418,99 @@ def test_continuous_state_serving_contract_is_saved(model):
     saved=cfg.export_accessed_config()
     assert saved['datasets']['vla_data']['obs_image_size']==[384,320]
     assert saved['framework']['action_model']['state_representation']=='continuous_expert_token'
+
+
+@pytest.fixture(params=['mlp', 'expert'])
+def teacher_field(request, model, monkeypatch):
+    """Exercise the actual FiLM and Gemma heads on the tiny prefix backbone above."""
+    cfg = OmegaConf.create(OmegaConf.to_container(model.config))
+    cfg.framework.action_model.update(dict(
+        ode_field=request.param, teacher_forcing=True, action_dim=20, state_dim=20,
+        action_horizon=32, state_representation='continuous_expert_token',
+    ))
+    cfg.framework.vlm_attention_mode = 'causal'
+    cfg.framework.qwenvl.attn_implementation = 'sdpa'
+    cfg.datasets.vla_data.fps = 50
+    policy = pi05.build_groundingpi_pi05(cfg).train()
+    if request.param == 'mlp':
+        # The production head starts at zero. Exercise the gradients after its first update.
+        nn.init.normal_(policy.action_model.output.weight, std=0.01)
+    prefix, mask, _, _ = inputs()
+    monkeypatch.setattr(policy, 'prepare_prefix', lambda examples: (prefix, mask))
+    rng = np.random.default_rng(128)
+    examples = [dict(
+        state=rng.normal(size=(1, 20)).astype(np.float32),
+        ode_start=rng.normal(size=20).astype(np.float32),
+        action=rng.normal(size=(32, 20)).astype(np.float32),
+        action_mask=np.ones(32, dtype=bool),
+    ) for _ in range(2)]
+    return policy, examples
+
+
+def test_teacher_field_parallel_matches_independent_queries_and_gradients(teacher_field):
+    policy, examples = teacher_field
+    velocity, _ = policy._conditioned_field(examples)
+    actions = torch.randn(2, 5, 20, requires_grad=True)
+    parallel = velocity(actions)
+    separate = torch.stack([velocity(step) for step in actions.unbind(dim=1)], dim=1)
+    torch.testing.assert_close(parallel, separate, atol=1e-5, rtol=1e-4)
+
+    probe = torch.randn_like(parallel)
+    params = [actions, *policy._watched.values()]
+    gradient = torch.autograd.grad((parallel * probe).sum(), params, retain_graph=True)
+    reference = torch.autograd.grad((separate * probe).sum(), params)
+    for actual, expected in zip(gradient, reference, strict=True):
+        assert expected.norm() > 0
+        torch.testing.assert_close(actual, expected, atol=5e-5, rtol=5e-4)
+
+    # Each action query can only see itself, even across multiple expert layers.
+    changed = actions.detach().clone()
+    changed[:, 2] += 4.0
+    with torch.no_grad():
+        perturbed = velocity(changed)
+    unaffected = [0, 1, 3, 4]
+    torch.testing.assert_close(parallel[:, unaffected], perturbed[:, unaffected], rtol=0, atol=0)
+    assert not torch.allclose(parallel[:, 2], perturbed[:, 2])
+
+
+def test_teacher_loss_uses_demo_predecessor_and_masks_both_ends(teacher_field):
+    policy, examples = teacher_field
+    # Right-arm prefix has one missing dimension halfway through. The other
+    # example has only the left arm and two valid steps at the episode tail.
+    examples[0]['action_mask'] = np.ones((32, 20), dtype=bool)
+    examples[0]['action_mask'][3, 11] = False
+    examples[1]['action_mask'] = np.zeros((32, 20), dtype=bool)
+    examples[1]['action_mask'][:2, :10] = True
+    with torch.no_grad():
+        velocity, start = policy._conditioned_field(examples)
+        targets = torch.tensor(np.stack([e['action'] for e in examples]))
+        masks = torch.tensor(np.stack([e['action_mask'] for e in examples]))
+        errors = []
+        for step in range(targets.shape[1]):
+            if step == 0:
+                previous = start
+                valid = masks[:, 0]
+            else:
+                valid = masks[:, step] & masks[:, step - 1]
+                previous = targets[:, step - 1].masked_fill(~masks[:, step - 1], 0)
+            delta = targets[:, step] - previous
+            errors.append((policy.dt * velocity(previous) - delta).square()[valid])
+        expected_loss = torch.cat(errors).mean()
+        torch.testing.assert_close(policy(examples)['action_loss'], expected_loss)
+        for example in examples:
+            example['action'][~example['action_mask']] = 950
+        torch.testing.assert_close(policy(examples)['action_loss'], expected_loss)
+
+
+def test_teacher_inference_runs_without_demonstrations(teacher_field):
+    policy, examples = teacher_field
+    policy.eval()
+    for example in examples:
+        del example['action'], example['action_mask']
+    with torch.no_grad():
+        velocity, start = policy._conditioned_field(examples)
+        first = start + policy.dt * velocity(start)
+        second = first + policy.dt * velocity(first)
+    path = policy.predict_action(examples)['normalized_actions']
+    assert path.shape == (2, 32, 20)
+    np.testing.assert_allclose(path[:, :2], torch.stack([first, second], dim=1).numpy(), rtol=1e-5, atol=1e-6)

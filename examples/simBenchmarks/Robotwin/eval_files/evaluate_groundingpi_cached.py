@@ -44,6 +44,9 @@ def main():
     parser.add_argument('--concurrency', type=int, help='Evaluation workers; defaults to GPU count')
     parser.add_argument('--cache-source', type=Path, default=CACHE_SOURCE)
     parser.add_argument('--check-cache', action='store_true')
+    parser.add_argument('--pim', action='store_true', help='Use the PIM multi-view, chunk-relative RoboTwin policy')
+    parser.add_argument('--resume-after-smoke', action='store_true',
+                        help='Continue an interrupted run with completed smoke results and no full suites started')
     parser.add_argument('--suites', nargs='+', choices=SUITES, default=list(SUITES))
     args = parser.parse_args()
     sys.path.insert(0, str(KIT / 'packages/roboscope-kit/src'))
@@ -74,7 +77,28 @@ def main():
         parser.error('An existing checkpoint and a fresh output directory are required')
     args.output = args.output.resolve()
     args.checkpoint = args.checkpoint.resolve()
-    args.output.mkdir(parents=True, exist_ok=False)
+    policy = Path(__file__).with_name('pim_roboscope_policy.py') if args.pim else KIT/'examples/groundingpi/policy.py'
+    if args.resume_after_smoke:
+        provenance = json.loads((args.output/'provenance.json').read_text())
+        if (provenance['checkpoint'] != str(args.checkpoint) or provenance['checkpoint_sha256'] != digest(args.checkpoint)
+                or provenance['policy_sha256'] != digest(policy) or provenance['policy_path'] != str(policy.resolve())
+                or provenance['seed_cache_source'] != str(args.cache_source/'seed-cache')):
+            parser.error('Checkpoint, policy or scene cache differs from the smoke run')
+        for suite in args.suites:
+            smoke = args.output / f'{suite}-smoke'
+            saved = json.loads((smoke/'result.json').read_text())
+            counts = saved['result']
+            errors = smoke/'errors.jsonl'
+            started = (args.output/f'{suite}-smoke.command.json').stat().st_mtime
+            ended = (smoke/'result.json').stat().st_mtime
+            parity = any(json.loads(p.read_text()).get('native_inference_parity')
+                         for p in args.output.glob('parity-*.json') if started <= p.stat().st_mtime <= ended)
+            if (saved['benchmark']['suite'] != suite or saved['inference']['checkpoint_path'] != str(args.checkpoint)
+                    or counts['state'] != 'complete' or counts['episodes'] != 1 or counts['total_steps'] <= 0
+                    or (errors.exists() and errors.stat().st_size) or not parity or (args.output/suite).exists()):
+                parser.error(f'Cannot resume from {smoke}')
+    else:
+        args.output.mkdir(parents=True, exist_ok=False)
     summary = {'state': 'validating_cache', 'suites': {},
                'concurrency': concurrency, 'replicas': len(gpus)}
     marker = str(args.output / 'parity-{pid}.json')
@@ -91,7 +115,8 @@ def main():
     try:
         save_status('evaluating')
         hashes = check_cache()
-        shutil.copytree(args.cache_source/'seed-cache', args.output/'seed-cache')
+        if not args.resume_after_smoke:
+            shutil.copytree(args.cache_source/'seed-cache', args.output/'seed-cache')
         for name, expected in hashes.items():
             if digest(args.output/name) != expected:
                 raise ValueError(f'Scene cache copy differs: {name}')
@@ -104,18 +129,19 @@ def main():
         manifest['defaults'].update(episodes=20, episode_shard_size=10, save_videos=False)
         write_json(args.output/'manifest.json', manifest)
         write_json(args.output/'policy.json', {'schema_version': 2, 'command': [
-            str(WORKSPACE/'envs/starvla/bin/python'), str(KIT/'examples/groundingpi/policy.py')],
+            str(WORKSPACE/'envs/starvla/bin/python'), str(policy.resolve())],
             'cwd': str(ROOT)})
         write_json(args.output/'provenance.json', {
             'purpose': 'local environment evaluation; not official benchmark scores',
-            'checkpoint': str(args.checkpoint), 'checkpoint_sha256': digest(args.checkpoint),
+            'checkpoint': str(args.checkpoint), 'checkpoint_sha256': provenance['checkpoint_sha256'] if args.resume_after_smoke else digest(args.checkpoint),
+            'policy_path': str(policy.resolve()), 'policy_sha256': digest(policy),
             'seed_cache_source': str(args.cache_source/'seed-cache'),
             'episodes_per_task': 20, 'gpus': gpus, 'autotune': False,
             'concurrency': concurrency, 'replicas': len(gpus),
             'revisions': {name: revision(path) for name, path in {
                 'kit': KIT, 'starvla': ROOT, 'robotwin': robotwin}.items()},
             'kit_diff': subprocess.check_output(['git', '-C', str(KIT), 'diff'], text=True),
-            'started': datetime.now(timezone.utc).isoformat()})
+            'started': provenance['started'] if args.resume_after_smoke else datetime.now(timezone.utc).isoformat()})
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=args.gpus, STARVLA_ROOT=str(ROOT),
                    PYTHONPATH=os.pathsep.join([str(KIT/'packages/roboscope-kit/src'), str(ROOT)]),
                    HF_HOME='/share/project/robot-rfm/cache/huggingface', HF_HUB_OFFLINE='1',
@@ -123,7 +149,7 @@ def main():
                    OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1', TOKENIZERS_PARALLELISM='false',
                    TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD='1', ROBOTWIN_SHARED_ENGINE='0',
                    GROUNDINGPI_VERIFY_PATH=marker, ROBOTWIN_INSTRUCTION_SEED_LIMIT='100')
-        for smoke in (True, False):
+        for smoke in ((False,) if args.resume_after_smoke else (True, False)):
             for suite in args.suites:
                 name = f'{suite}-smoke' if smoke else suite
                 summary['state'] = name

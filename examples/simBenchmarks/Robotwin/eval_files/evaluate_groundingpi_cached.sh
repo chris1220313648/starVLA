@@ -8,7 +8,7 @@ WORKSPACE="$(cd -- "$REPO_ROOT/../.." && pwd)"
 SDK_PYTHON="${SDK_PYTHON:-$WORKSPACE/envs/roboscope-kit/bin/python}"
 CACHE_SOURCE="${CACHE_SOURCE:-$WORKSPACE/experiments/roboscope-groundingpi/cache_20261110_170840}"
 
-# Use the same cache for scene seeds and its matching graphics libraries.
+# Locate the seed cache and its Vulkan loader.
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
     case "${args[i]}" in
@@ -22,10 +22,12 @@ for ((i = 0; i < ${#args[@]}; i++)); do
 done
 # Resolve relative cache paths for the graphics library environment.
 CACHE_SOURCE="$(realpath -m -- "$CACHE_SOURCE")"
-DRIVER_ROOT="$CACHE_SOURCE/driver-libs/usr"
+CACHED_DRIVER="$CACHE_SOURCE/driver-libs/usr"
+# Different hosts may need NVIDIA userspace libraries matching their kernel driver.
+DRIVER_ROOT="${ROBOSCOPE_DRIVER_ROOT:-$CACHED_DRIVER}"
 if [[ -f "$DRIVER_ROOT/share/vulkan/icd.d/nvidia_icd.json" ]]; then
     export VK_ICD_FILENAMES="$DRIVER_ROOT/share/vulkan/icd.d/nvidia_icd.json"
-    export LD_LIBRARY_PATH="$DRIVER_ROOT/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
+    export LD_LIBRARY_PATH="$DRIVER_ROOT/lib/x86_64-linux-gnu:$CACHED_DRIVER/lib/x86_64-linux-gnu:${LD_LIBRARY_PATH:-}"
 fi
 
 exec "$SDK_PYTHON" "$SCRIPT_DIR/evaluate_groundingpi_cached.py" \

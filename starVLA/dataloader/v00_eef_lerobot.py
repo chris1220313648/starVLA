@@ -37,6 +37,8 @@ join (see ``join_episode_table``).
 Sampling: weighted_without_replacement assigns global batch slots by weight * valid frames
 and traverses each source's shuffled frames before repeating. Older configs default to
 independent weighted draws with replacement.
+When validation_fraction is enabled, only training episodes contribute to these frame counts
+and normalization statistics. Validation samples address an exact held-out episode and frame.
 """
 import argparse
 import bisect
@@ -718,7 +720,11 @@ class Subset:
         self.episodes, self.lowdim, self.lowdim_columns = load_lowdim(meta, lowdim_dir)
         if max_episodes:
             self.episodes = self.episodes.iloc[:max_episodes].reset_index(drop=True)
-        self.ends = np.cumsum(self.episodes['length'].to_numpy())
+        lengths = self.episodes['length'].to_numpy()
+        self.starts = np.cumsum(lengths) - lengths  # Physical rows in the unfiltered mmap.
+        self.validation_mask = self.episodes['episode_index'].isin(meta.get('validation_episodes', [])).to_numpy()
+        self.training_rows = np.flatnonzero(~self.validation_mask)
+        self.ends = np.cumsum(lengths[self.training_rows])
 
     @property
     def frames(self):
@@ -729,7 +735,7 @@ class Subset:
         validity, reading only the episode rows [start, stop] of the memory-mapped copy."""
         n = int(ep['length'])
         lo, hi = start, min(stop + 1, n)
-        base = int(self.ends[e]) - n
+        base = int(self.starts[e])
         block = np.asarray(self.lowdim[base + lo:base + hi])
 
         def get(name, at):
@@ -761,29 +767,51 @@ class Subset:
             raise ValueError('Non-finite EEF values')
         return state, action, valid, present
 
-    def frame_images(self, ep, frame, read_video=None):
-        images = []
+    def video_segments(self, ep):
         for view in VIEWS:
             cam = self.meta['cameras'][view]
             if cam is None:
-                images.append(None)
+                yield view, None, 0.0
                 continue
             key = f'observation.images.{cam}'
             path = self.root / self.meta['video_path'].format(
                 video_key=key, chunk_index=int(ep[f'videos/{key}/chunk_index']), file_index=int(ep[f'videos/{key}/file_index']))
-            stamp = float(ep[f'videos/{key}/from_timestamp']) + frame / self.meta['fps']
+            yield view, path, float(ep[f'videos/{key}/from_timestamp'])
+
+    def frame_images(self, ep, frame, read_video=None):
+        images = []
+        for view, path, start in self.video_segments(ep):
+            if path is None:
+                images.append(None)
+                continue
+            stamp = start + frame / self.meta['fps']
             images.append(decode_frame(path, stamp) if read_video is None else read_video(path, stamp, view))
         return images
+
+    def validation_row(self, episode_index, frame=None):
+        ids = self.episodes['episode_index'].to_numpy()  # episode_table sorts by episode_index.
+        row = int(np.searchsorted(ids, episode_index))
+        if row == len(ids) or ids[row] != episode_index or not self.validation_mask[row]:
+            raise ValueError(f'{self.root}: episode {episode_index} is not in the validation split')
+        # Cleaning can retain several disjoint segments of the same original episode.
+        if frame is not None and 'frame_offset' in self.episodes:
+            stop = int(np.searchsorted(ids, episode_index, side='right'))
+            offsets = self.episodes['frame_offset'].to_numpy()
+            row += max(0, int(np.searchsorted(offsets[row:stop], frame, side='right')) - 1)
+        return row
 
     def sample(self, rng, horizon, stats, opts, g=None):
         """One training sample. ``opts``: representation, training, color_jitter, image_input_mode,
         image_factor, image_max_pixels (see ``V00EEFMixture``)."""
-        training = opts['training']
         if g is None:
             g = int(rng.integers(self.frames))
-        e = bisect.bisect_right(self.ends, g)
+        slot = bisect.bisect_right(self.ends, g)
+        frame = g - (int(self.ends[slot - 1]) if slot else 0)
+        return self.frame_sample(self.training_rows[slot], frame, horizon, stats, opts, rng)
+
+    def frame_sample(self, e, frame, horizon, stats, opts, rng=None):
+        training = opts['training']
         ep = self.episodes.iloc[e]
-        frame = g - (int(self.ends[e - 1]) if e else 0)
         state, action, valid, present = self.window_vectors(e, ep, frame, frame + horizon)
         if not valid.any():
             return None  # last frame of a next-state dataset has no target
@@ -841,6 +869,11 @@ def source_settings(data_cfg):
     settings['action_representation'] = settings['action_representation'] or 'abs'
     if settings['action_representation'] not in ACTION_REPRESENTATIONS:
         raise ValueError(f'action_representation must be one of {ACTION_REPRESENTATIONS}')
+    fraction = float(data_cfg.get('validation_fraction', 0))
+    if not 0 <= fraction < 1:
+        raise ValueError('validation_fraction must be in [0, 1)')
+    if fraction:  # Omit when disabled so existing caches retain their fingerprint.
+        settings['validation_fraction'] = fraction
     method = data_cfg.get('stats_quantile_method')
     if settings['stats_episodes_per_subset'] == 'all' or method is not None:
         if settings['stats_episodes_per_subset'] != 'all' or method != 'histogram':
@@ -860,7 +893,7 @@ def fingerprint(settings):
     return hashlib.sha256((INDEX_VERSION + json.dumps(stable, sort_keys=True)).encode()).hexdigest()
 
 
-def _action_targets(state, action, valid, arms, representation, horizon):
+def action_targets(state, action, valid, arms, representation, horizon):
     """Every valid action target the sampler can emit for one episode."""
     if representation == 'abs':
         return action[valid]
@@ -873,13 +906,15 @@ def _action_targets(state, action, valid, arms, representation, horizon):
 def _subset_stats(meta, lowdim_dir, max_episodes, count, seed, representation, horizon):
     """Frames, episodes and sampled statistics of one sub-dataset, read from its compact copy."""
     subset = Subset(meta, lowdim_dir, max_episodes)
+    if not len(subset.training_rows):
+        return 0, 0, [], {}
     rng = np.random.default_rng([seed, int(hashlib.md5(meta['root'].encode()).hexdigest()[:8], 16)])
-    chosen = rng.choice(len(subset.episodes), size=min(count, len(subset.episodes)), replace=False)
+    chosen = rng.choice(subset.training_rows, size=min(count, len(subset.training_rows)), replace=False)
     moments, values = [], {'state': [], 'action': []}
     for e in sorted(chosen):
         ep = subset.episodes.iloc[e]
         state, action, valid, present = subset.window_vectors(e, ep, 0, int(ep['length']))
-        targets = _action_targets(state, action, valid, meta['arms'], representation, horizon)
+        targets = action_targets(state, action, valid, meta['arms'], representation, horizon)
         for key, value in (('state', state), ('action', targets)):
             moments.append((key, present, value.min(0), value.max(0), value.sum(0), np.square(value).sum(0), len(value)))
             values[key].append(value)
@@ -890,11 +925,11 @@ def _subset_stats(meta, lowdim_dir, max_episodes, count, seed, representation, h
         value = np.concatenate(parts)
         keep = rng.choice(len(value), size=min(QUANTILE_ROWS_PER_SUBSET, len(value)), replace=False)
         samples[key] = (value[keep].astype(np.float32), subset.frames / len(keep), present)
-    return subset.frames, len(subset.episodes), moments, samples
+    return subset.frames, len(subset.training_rows), moments, samples
 
 
 def _target_blocks(state, action, valid, arms, representation, horizon):
-    """The same valid pairs as _action_targets, recomputing no rotations across steps."""
+    """The same valid pairs as action_targets, recomputing no rotations across steps."""
     if representation == 'abs':
         yield action[valid]
         return
@@ -929,7 +964,7 @@ def _full_subset_stats(meta, lowdim_dir, settings, first=0, stop=None):
     horizon = int(settings['action_horizon'] or 32)
     if horizon < 1 or not subset.frames:
         raise ValueError(f'Invalid horizon or empty subset: {meta["root"]}')
-    lengths = subset.episodes['length'].to_numpy(dtype=np.int64)
+    lengths = subset.episodes['length'].to_numpy(dtype=np.int64)[subset.training_rows]
     if stop is None:
         stop = len(lengths)
     if not 0 <= first < stop <= len(lengths):
@@ -944,7 +979,7 @@ def _full_subset_stats(meta, lowdim_dir, settings, first=0, stop=None):
         action_rows = h * valid_rows - h * (h - 1) // 2
     for e in range(first, stop):
         length = lengths[e]
-        state, action, valid, present = subset.window_vectors(e, {'length': length}, 0, int(length))
+        state, action, valid, present = subset.window_vectors(subset.training_rows[e], {'length': length}, 0, int(length))
         if e == first:
             states, actions = StreamingStats(present), StreamingStats(present)
         states.update(state)
@@ -995,6 +1030,8 @@ def plan(data_cfg, work_dir, workers=32):
             for meta in subsets:
                 expected_frames.append(meta.pop('expected_frames'))
                 meta['episode_source'] = source.get('episode_source') or 'meta'
+                if settings.get('validation_fraction'):
+                    meta['validation_key'] = [source['name'], str(Path(meta['root']).relative_to(source['path']))]
             if source.get('segments_dir'):
                 from starVLA.dataloader.v00_segments import prepare_segments
                 prepare_segments(source, subsets, work_dir.resolve())
@@ -1004,6 +1041,25 @@ def plan(data_cfg, work_dir, workers=32):
         fingerprint=fingerprint(settings), settings=settings, stats_key=data_cfg.get('stats_key', 'v00_eef'),
         normalization=data_cfg.get('normalization', 'legacy'),
         sources=sources, expected_frames=expected_frames if full else [])) + '\n')
+
+
+def _record_validation_episodes(meta, arrays, settings):
+    """Hash the episode identity so appending data or changing build parallelism preserves the split."""
+    seed = settings['seed'] if settings['seed'] is not None else 42
+    key = json.dumps([seed, *meta['validation_key']], ensure_ascii=False).encode() + b'\0'
+    threshold = int(settings['validation_fraction'] * (1 << 64))
+    limit = settings['max_episodes_per_subset'] or None
+    held, lengths, offsets = [], [], []
+    for row, episode in enumerate(arrays['episode_index'][:limit]):
+        value = hashlib.sha256(key + str(int(episode)).encode()).digest()[:8]
+        if int.from_bytes(value, 'big') < threshold:
+            held.append(int(episode))
+            lengths.append(int(arrays['length'][row]) - int(meta['action_source'] == 'next_state'))
+            if 'frame_offset' in arrays:
+                offsets.append(int(arrays['frame_offset'][row]))
+    meta.update(validation_episodes=held, validation_episode_lengths=lengths, validation_frames=sum(lengths))
+    if offsets:
+        meta['validation_frame_offsets'] = offsets
 
 
 def _build_subset(job):
@@ -1016,11 +1072,15 @@ def _build_subset(job):
             if not len(data):
                 return i, dict(meta=meta, error='No frames retained by cleaning')
         changed = write_lowdim(meta, cache / LOWDIM_DIR, data, arrays)
+        if settings.get('validation_fraction'):
+            _record_validation_episodes(meta, arrays, settings)
         rows = len(data)
         if settings.get('stats_quantile_method') == 'histogram':
             lengths = arrays['length'][:settings['max_episodes_per_subset'] or None]
             if not len(lengths):
                 raise ValueError('Empty episode table')
+            if meta.get('validation_episodes'):
+                lengths = lengths[~np.isin(arrays['episode_index'][:len(lengths)], meta['validation_episodes'])]
             return i, dict(meta=meta, frames=int(lengths.sum()), episodes=len(lengths), lengths=lengths,
                            moments=[], rows=rows, changed=changed)
         del data, arrays
@@ -1062,6 +1122,8 @@ def _stats_pieces(results, target):
         if 'error' in result:
             continue
         ends = np.cumsum(result.pop('lengths'), dtype=np.int64)
+        if not len(ends):  # A validation-only subset has no training statistics.
+            continue
         frames = int(ends[-1])
         count = (frames + target - 1) // target
         cuts = np.searchsorted(ends, frames * np.arange(1, count) // count) + 1
@@ -1076,6 +1138,9 @@ def _stats_pieces(results, target):
 
 def _stats_piece(job):
     i, meta, lowdim_dir, settings, first, stop = job
+    if first == stop == 0 and meta.get('episodes') == 0:
+        # Plot-only rebuilds also enumerate subsets held out in their entirety.
+        return i, 0, [], {}
     try:
         frames, _, moments, samples = _full_subset_stats(meta, lowdim_dir, settings, first, stop)
     except Exception as exc:
@@ -1136,7 +1201,7 @@ def build(data_root_dir, work_dir, shard=0, num_shards=1, workers=None, threads=
                   f'{processes} processes', flush=True)
             completed, start = 0, time.monotonic()
             last = start
-            jobs = ((i, metas[i], cache / LOWDIM_DIR, plan['settings'], first, stop)
+            jobs = ((i, results[i]['meta'], cache / LOWDIM_DIR, plan['settings'], first, stop)
                     for _, i, first, stop in pieces)
             with ctx.Pool(processes, initializer=_limit_arrow_threads) as pool:
                 for i, size, moments, samples in pool.imap_unordered(_stats_piece, jobs):
@@ -1210,9 +1275,19 @@ def finalize(data_root_dir, work_dir, num_shards=1):
         i += len(source['subsets'])
         if not subsets:
             raise RuntimeError(f'Every sub-dataset of {source["name"]} failed')
-        sources.append(dict(source, subsets=subsets, frames=sum(m['frames'] for m in subsets),
-                            episodes=sum(m['episodes'] for m in subsets)))
-        print(f'[data] {source["name"]}: {sources[-1]["episodes"]} episodes, {sources[-1]["frames"]} frames', flush=True)
+        source = dict(source, subsets=subsets, frames=sum(m['frames'] for m in subsets),
+                      episodes=sum(m['episodes'] for m in subsets))
+        counts = f'{source["episodes"]} training episodes, {source["frames"]} training frames'
+        if settings.get('validation_fraction'):
+            source['validation_episode_count'] = sum(len(set(m['validation_episodes'])) for m in subsets)
+            source['validation_frames'] = sum(m['validation_frames'] for m in subsets)
+            counts += f', {source["validation_episode_count"]} validation episodes, {source["validation_frames"]} validation starts'
+        sources.append(source)
+        print(f'[data] {source["name"]}: {counts}', flush=True)
+    if settings.get('validation_fraction') and not any(s['validation_frames'] for s in sources):
+        raise ValueError('Validation split is empty. Increase validation_fraction or include more episodes.')
+    if not acc:
+        raise ValueError('No training episodes remain to estimate normalization statistics')
     stats = {}
     for key, a in acc.items():
         if (a['n'] == 0).any():
@@ -1233,6 +1308,9 @@ def finalize(data_root_dir, work_dir, num_shards=1):
     index = dict(version=INDEX_VERSION, fingerprint=plan['fingerprint'], settings=settings, stats_key=plan['stats_key'],
                  action_representation=settings['action_representation'], total_frames=total, sources=sources,
                  skipped=skipped)
+    if settings.get('validation_fraction'):
+        index['validation_episode_count'] = sum(s['validation_episode_count'] for s in sources)
+        index['validation_frames'] = sum(s['validation_frames'] for s in sources)
     # Files of sub-datasets that left the version (or failed) and leftovers of killed writers.
     lowdim_dir = cache / LOWDIM_DIR
     keep = {p.name for m in (results[j]['meta'] for j in kept) for p in lowdim_paths(m, lowdim_dir)}
@@ -1280,11 +1358,14 @@ class V00EEFMixture(Dataset):
         self.max_episodes = data_cfg.get('max_episodes_per_subset')
         weights = {s['name']: float(s.get('weight', 1.0)) for s in data_cfg.sources}
         self.sources = self.index['sources']
-        mass = np.array([weights[s['name']] * s['frames'] for s in self.sources], dtype=np.float64)
-        if not np.isfinite(mass).all() or (mass < 0).any() or mass.sum() <= 0:
-            raise ValueError('Source weights must be non-negative with a positive total')
+        self.source_weights = np.array([weights[s['name']] for s in self.sources], dtype=np.float64)
+        mass = self.source_weights * [s['frames'] for s in self.sources]
+        if (self.source_weights < 0).any() or not np.isfinite(mass.sum()) or mass.sum() <= 0:
+            raise ValueError('Source weights must be finite and non-negative with positive training mass')
         self.source_p = mass / mass.sum()
-        self.subset_p = [np.array([m['frames'] for m in s['subsets']], np.float64) / s['frames'] for s in self.sources]
+        # A source containing only held-out episodes has zero training mass and is never drawn.
+        self.subset_p = [np.array([m['frames'] for m in s['subsets']], np.float64) / s['frames']
+                         if s['frames'] else None for s in self.sources]
         self.length = int(data_cfg.get('samples_per_epoch') or self.index['total_frames'])
         self.loaded = OrderedDict()
         self.video_reader = VideoReader(data_cfg.get('invalid_video_ranges_file'))
@@ -1325,6 +1406,28 @@ class V00EEFMixture(Dataset):
                 self.loaded.popitem(last=False)
         self.loaded.move_to_end(key)
         return self.loaded[key]
+
+    def validation_video_segments(self, si, ji, episode_index):
+        """Camera file paths and start times used to exclude known unreadable validation frames."""
+        subset = self.subset(si, ji)
+        ep = subset.episodes.iloc[subset.validation_row(episode_index)]
+        return [(path, start) for _, path, start in subset.video_segments(ep) if path is not None]
+
+    def validation_sample(self, si, ji, episode_index, frame):
+        """Read exactly the requested held-out frame with training statistics and no augmentation."""
+        subset = self.subset(si, ji)
+        row = subset.validation_row(episode_index, frame)
+        ep = subset.episodes.iloc[row]
+        local_frame = frame - int(ep.get('frame_offset', 0))
+        length = int(ep['length']) - int(subset.meta['action_source'] == 'next_state')
+        if not 0 <= local_frame < length:
+            raise IndexError(f'{subset.root}: no validation target for episode {episode_index}, frame {frame}')
+        source = self.sources[si]['name']
+        read_video = partial(self.video_reader.read, source=source, index=frame, attempt=1)
+        options = dict(self.opts, training=False, read_video=read_video)
+        sample = subset.frame_sample(row, local_frame, self.horizon, self.stats, options)
+        sample['source'] = source
+        return sample
 
     def __getitem__(self, index):
         index = int(index)
@@ -1374,11 +1477,17 @@ def main():
     parser.add_argument('--threads', type=int, default=4, help='build: parquet shards read in parallel per process')
     parser.add_argument('--shard', type=int, default=0, help='build: this node handles index %% num_shards == shard')
     parser.add_argument('--num-shards', type=int, default=1)
-    args = parser.parse_args()
+    args, overrides = parser.parse_known_args()
     work_dir = Path(args.work_dir)
     if args.command == 'plan':
         from omegaconf import OmegaConf
-        return plan(OmegaConf.load(args.config_yaml).datasets.vla_data, work_dir)
+        config = OmegaConf.load(args.config_yaml)
+        if overrides:
+            from starVLA.training.trainer_utils.trainer_tools import normalize_dotlist_args
+            config = OmegaConf.merge(config, OmegaConf.from_dotlist(normalize_dotlist_args(overrides)))
+        return plan(config.datasets.vla_data, work_dir)
+    if overrides:
+        parser.error(f'unrecognized arguments: {" ".join(overrides)}')
     if args.command == 'build':
         return build(args.data_root_dir, work_dir, args.shard, args.num_shards, args.workers, args.threads)
     return finalize(args.data_root_dir, work_dir, args.num_shards)

@@ -17,20 +17,20 @@ import torch
 import torch.distributed as dist
 
 
-def _exclude_video(keep, meta, episodes, ends, ranges):
+def _exclude_video(keep, meta, episodes, ends, ranges, rows):
     """Use exactly the timestamps and inclusive endpoints used by Subset.frame_images."""
     offsets = episodes.get('frame_offset')
     for i, cam in enumerate(episodes['cams'].tolist()):
         chunks, files, starts = (episodes[f'v{i}_{k}'] for k in ('chunk', 'file', 'from'))
-        for e, start in enumerate(starts[:len(ends)]):
+        for slot, e in enumerate(rows):
             path = Path(meta['root']) / meta['video_path'].format(
                 video_key='observation.images.' + cam, chunk_index=int(chunks[e]), file_index=int(files[e]))
             intervals = ranges.get(str(path))
             if not intervals:
                 continue
-            base = int(ends[e - 1]) if e else 0
+            base = int(ends[slot - 1]) if slot else 0
             first = int(offsets[e]) if offsets is not None else 0
-            times = float(start) + (first + np.arange(int(ends[e]) - base)) / meta['fps']
+            times = float(starts[e]) + (first + np.arange(int(ends[slot]) - base)) / meta['fps']
             for lo, hi in intervals:
                 keep[base + times.searchsorted(lo):base + times.searchsorted(hi, 'right')] = False
 
@@ -45,16 +45,21 @@ def _source_order(ds, si, ranges, affected):
         keep = valid[start:start + meta['frames']]
         start += meta['frames']
         next_state = meta['action_source'] == 'next_state'
-        if not next_state and meta['root'] not in affected:
+        if not len(keep) or (not next_state and meta['root'] not in affected):
             continue
         with np.load(lowdim_paths(meta, ds.lowdim_dir)[1]) as episodes:
-            ends = episodes['length'][:meta['episodes']].cumsum()
+            # Frame orders use the same compact training coordinates as Subset.sample.
+            rows = np.arange(meta['episodes'])
+            if meta.get('validation_episodes'):
+                ids = episodes['episode_index'][:meta['episodes'] + len(meta['validation_episodes'])]
+                rows = np.flatnonzero(~np.isin(ids, meta['validation_episodes']))
+            ends = episodes['length'][rows].cumsum()
             if ends[-1] != len(keep):
                 raise ValueError(f"Episode lengths disagree with index for {meta['root']}")
             if next_state:
                 keep[ends - 1] = False
             if meta['root'] in affected:
-                _exclude_video(keep, meta, episodes, ends, ranges)
+                _exclude_video(keep, meta, episodes, ends, ranges, rows)
     dtype = np.uint32 if len(valid) <= 2**32 else np.int64
     order = np.flatnonzero(valid).astype(dtype, copy=False)
     np.random.default_rng([ds.seed, si, 1, 1026]).shuffle(order)
