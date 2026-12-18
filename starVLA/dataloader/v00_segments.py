@@ -60,7 +60,7 @@ def prepare_segments(source, subsets, work):
                  owner=np.repeat(np.arange(len(rows)), right - left), start=bounds[:, 0], stop=bounds[:, 1])
 
 
-def compact(data, arrays, path):
+def compact(data, arrays, path, *, record_end=False):
     """Each span becomes a separate episode, so windows and retries cannot cross a gap."""
     if path is None:
         raise ValueError('Subset missing from the cleaning index')
@@ -72,6 +72,8 @@ def compact(data, arrays, path):
 
     base = (np.cumsum(arrays['length']) - arrays['length'])[owner]
     result = dict(arrays, length=stop - start, frame_offset=start)
+    if record_end:
+        result['natural_end'] = stop == arrays['length'][owner]
     result['episode_index'] = arrays['episode_index'][owner]
     for i in range(len(arrays['cams'])):
         for field in ('chunk', 'file', 'from'):

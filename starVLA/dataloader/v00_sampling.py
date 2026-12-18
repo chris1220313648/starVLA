@@ -35,6 +35,28 @@ def _exclude_video(keep, meta, episodes, ends, ranges):
                 keep[base + times.searchsorted(lo):base + times.searchsorted(hi, 'right')] = False
 
 
+def prepare_anchors(meta, arrays, settings):
+    limit = settings['max_episodes_per_subset'] or None
+    lengths = arrays['length'][:limit]
+    ends = lengths.cumsum()
+    keep = np.ones(int(lengths.sum()), dtype=bool)
+    if meta.get('stats_bad_ranges'):
+        _exclude_video(keep, meta, arrays, ends, meta['stats_bad_ranges'])
+
+    # Only a natural end can repeat. The final row alone has no next-state target.
+    tail = int(meta['action_source'] == 'next_state')
+    horizon = int(settings['action_horizon'])
+    natural = arrays.get('natural_end')
+    for i, (length, end) in enumerate(zip(lengths, ends)):
+        base = end - length
+        required = 1 if natural is None or natural[i] else horizon
+        stop = max(base, end - tail - required + 1)
+        keep[stop:end] = False
+    # One bit per physical row. The sampler and statistics consume the exact same mask.
+    arrays['train_mask'] = np.packbits(keep)
+    meta['train_anchors'] = int(keep.sum())
+
+
 def _source_order(ds, si, ranges, affected):
     from .v00_eef_lerobot import lowdim_paths
 
@@ -44,6 +66,12 @@ def _source_order(ds, si, ranges, affected):
     for meta in src['subsets']:
         keep = valid[start:start + meta['frames']]
         start += meta['frames']
+        if 'train_anchors' in meta:
+            with np.load(lowdim_paths(meta, ds.lowdim_dir)[1]) as episodes:
+                keep[:] = np.unpackbits(episodes['train_mask'], count=len(keep))
+            if keep.sum() != meta['train_anchors']:
+                raise ValueError(f"Training mask disagrees with index for {meta['root']}")
+            continue
         next_state = meta['action_source'] == 'next_state'
         if not next_state and meta['root'] not in affected:
             continue
@@ -70,6 +98,11 @@ def _prepare(ds, directory=None):
     roots = {m['root'] for s in ds.sources for m in s['subsets']}
     ranges = {p: rule['ranges'] for p, rule in reader.files.items()
               if p.split('/videos/')[0] in roots and reader.matches(p, rule)}
+    if 'stats_weighting' in getattr(ds, 'index', {}).get('settings', {}):
+        expected = {p: v for source in ds.sources for m in source['subsets']
+                    for p, v in m.get('stats_bad_ranges', {}).items()}
+        if expected != ranges:
+            raise ValueError('Active video exclusions changed. Recompute weighted statistics.')
     affected = {p.split('/videos/')[0] for p in ranges}
 
     def prepare(si):
@@ -174,7 +207,10 @@ class WeightedFrameOrder:
         if cycle and len(order) > 1:
             stride, shift = _cycle(self.seed, si, cycle, len(order))
             pos = (stride * pos + shift) % len(order)
-        g = int(order[pos])
+        return self.source_location(si, pos)
+
+    def source_location(self, si, pos):
+        g = int(self.orders[si][pos])
         ends = self.ends[si]
         ji = bisect.bisect_right(ends, g)
         return si, ji, g - (ends[ji - 1] if ji else 0)

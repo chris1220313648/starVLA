@@ -4,6 +4,12 @@ An active worker owns two dense histograms, independent of the number of
 episodes. Only occupied bins are returned, then merged and discarded by the
 parent. The node pickle stores one aggregate per key, never one per subset.
 """
+import ctypes
+from functools import lru_cache
+from pathlib import Path
+import subprocess
+import tempfile
+
 import numpy as np
 
 _SHIFT = 23 - 9  # retain sign, all 8 exponent bits and 9 fraction bits
@@ -64,6 +70,97 @@ class StreamingStats:
         return moment, (ids, mass)
 
 
+@lru_cache(maxsize=1)
+def window_kernel():
+    """Compile on the preparation host only. No compiler is needed by training."""
+    with tempfile.TemporaryDirectory(prefix='pim-stats-') as tmp:
+        so = Path(tmp) / 'windows.so'
+        subprocess.run(['g++', '-O3', '-std=c++17', '-ffp-contract=off', '-fPIC', '-shared',
+                        str(Path(__file__).with_suffix('.cpp')), '-o', str(so)], check=True)
+        fn = ctypes.CDLL(str(so)).accumulate_windows
+        f64 = np.ctypeslib.ndpointer(dtype=np.float64, flags='C_CONTIGUOUS')
+        i32 = np.ctypeslib.ndpointer(dtype=np.int32, flags='C_CONTIGUOUS')
+        fn.argtypes = [ctypes.c_int] * 3 + [f64] * 4 + [i32, f64, f64]
+        fn.restype = ctypes.c_int
+        return fn
+
+
+def _accumulate(state, action, spans, present, hist, moments, horizon):
+    from .v00_eef_lerobot import rot6d_to_matrix
+    n = len(spans)
+    if (n > 50_000_000 or state.shape != (n, 20) or action.shape != (n, 20)
+            or spans.shape != (n,) or present.shape != (20,)
+            or hist.shape != (20, _BINS) or moments.shape != (4, 20)
+            or not hist.flags.writeable or not moments.flags.writeable):
+        raise ValueError('Unexpected PIM statistics block dimensions')
+    for off in (0, 10):
+        if not present[off]:
+            continue
+        sr = rot6d_to_matrix(state[:, off + 3:off + 9])
+        ar = rot6d_to_matrix(action[:, off + 3:off + 9])
+        if window_kernel()(n, off, horizon, state, action, sr, ar, spans, hist, moments):
+            raise ValueError('Invalid PIM window length or non-finite target')
+
+
+def training_anchor_stats(meta, lowdim_dir, settings, first=0, stop=None):
+    """Compute each pose once. Each active dimension shares one anchor's mass over all H targets."""
+    from .v00_eef_lerobot import Subset, lowdim_paths
+    npy_path, npz_path = lowdim_paths(meta, lowdim_dir)
+    with np.load(npz_path) as z:
+        lengths = z['length'][:settings['max_episodes_per_subset'] or None]
+        ends = lengths.cumsum()
+        stop = len(ends) if stop is None else stop
+        if not 0 <= first < stop <= len(ends):
+            raise ValueError('Invalid PIM episode interval')
+        start = int(ends[first] - lengths[first])
+        end = int(ends[stop - 1])
+        bits = z['train_mask'][start // 8:(end + 7) // 8]
+        keep = np.unpackbits(bits, count=end - start + start % 8)[start % 8:].view(bool)
+        layout = dict(zip(z['columns'].tolist(), zip(np.r_[0, z['widths'].cumsum()[:-1]], z['widths'])))
+    if not keep.any():
+        return end - start, stop - first, [], {}
+    horizon = int(settings['action_horizon'])
+    if not 1 <= horizon <= 4096:
+        raise ValueError('Invalid PIM horizon')
+    # The final row cannot be a next-state reference.
+    tail = int(meta['action_source'] == 'next_state')
+    weight = float(meta['stats_weight'])
+    subset = Subset.__new__(Subset)
+    subset.meta = meta
+    raw = np.load(npy_path, mmap_mode='r')
+    hist = np.zeros((20, _BINS), np.float64)
+    moments = np.zeros((4, 20), np.float64)
+    moments[0], moments[1] = np.inf, -np.inf
+    states = None
+    i = first
+    while i < stop:
+        base = int(ends[i] - lengths[i])
+        j = min(stop, max(i + 1, int(ends.searchsorted(base + 65536, side='right'))))
+        last = int(ends[j - 1])
+        block = raw[base:last]
+        active = keep[base-start:last-start]
+        # At segment boundaries a next-state target may read a neighbour into
+        # a scratch row. Spans below prevent that row from being supervised.
+        def get(name, at):
+            off, width = layout[name]
+            return block[at, off:off+width]
+        state, action, _, present = subset._vectors(len(block), get, 0, len(block))
+        if states is None:
+            states = StreamingStats(present)
+        states.update(state[active])
+        remaining = np.repeat(ends[i:j], lengths[i:j]) - np.arange(base, last) - tail
+        spans = np.where(active, np.minimum(remaining, horizon), 0).astype(np.int32)
+        _accumulate(state, action, spans, present, hist, moments, horizon)
+        i = j
+    n = int(keep.sum())
+    if states.count != n or not np.allclose(hist.sum(axis=1), n * present, rtol=1e-8):
+        raise ValueError(f'PIM anchor/statistics mismatch in {meta["root"]}')
+    sm, sb = states.finish('state', weight)
+    am = ('action', present, *moments, n)
+    ids = np.flatnonzero(hist).astype(np.uint32)
+    return end - start, stop - first, [sm, am], dict(state=sb, action=(ids, hist.ravel()[ids] * weight))
+
+
 def empty_histograms(dim):
     return {key: np.zeros((dim, _BINS), dtype=np.float64) for key in ('state', 'action')}
 
@@ -108,8 +205,6 @@ def _plot_bins(row, lo, hi, q01, q99):
 
 def plot_distributions(histograms, stats, representation, output_dir):
     """Render the same per-arm, frame-weighted distributions used for EEF20 quantiles."""
-    import tempfile
-    from pathlib import Path
     from matplotlib.figure import Figure
 
     fields = ('X', 'Y', 'Z', 'R11', 'R21', 'R31', 'R12', 'R22', 'R32', 'Gripper')
