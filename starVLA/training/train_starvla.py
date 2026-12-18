@@ -139,11 +139,75 @@ def prepare_data(cfg, accelerator, output_dir) -> DataLoader:
     return vla_train_dataloader
 
 
+def _flow_inputs(examples, shape, seed, device):
+    # Key random inputs by the global validation index so changing batch size or GPU count
+    # preserves the noise and flow time used to evaluate each example.
+    noise = np.empty(shape, dtype=np.float32)
+    times = np.empty(len(examples), dtype=np.float32)
+    for row, example in enumerate(examples):
+        rng = np.random.default_rng([seed, example["validation_index"]])
+        noise[row] = rng.standard_normal(shape[1:], dtype=np.float32)
+        times[row] = 0.001 + 0.999 * rng.beta(1.5, 1.0)
+    return torch.from_numpy(noise).to(device), torch.from_numpy(times).to(device)
+
+
+@torch.inference_mode()
+def evaluate_pim(model, dataloader, device, seed):
+    """Evaluate this rank's held-out windows on replicated (ZeRO-2) weights."""
+    flow_sum = action_sum = weighted_count = 0.0
+    valid_elements = samples = 0
+    was_training = model.training
+    model.eval()
+    try:
+        # A plain DataLoader may draw its worker base seed from torch's CPU RNG.
+        with torch.random.fork_rng(devices=[device] if device.type == "cuda" else []):
+            for batch_no, examples in enumerate(dataloader, 1):
+                actions = np.stack([example["action"] for example in examples])
+                mask = np.stack([example["action_mask"] for example in examples]).astype(bool, copy=False)
+                if mask.shape == actions.shape[:2]:
+                    mask = np.broadcast_to(mask[..., None], actions.shape)
+                noise, times = _flow_inputs(examples, actions.shape, seed, device)
+                with torch.autocast(device.type, dtype=torch.bfloat16, enabled=device.type == "cuda"):
+                    loss = model(examples, noise=noise, time=times)["action_loss"]
+                    predictions = model.predict_action(examples, noise=noise)["normalized_actions"]
+                if predictions.shape != actions.shape or mask.shape != actions.shape:
+                    raise ValueError("PIM validation predictions and masks must match the action targets")
+                count = int(mask.sum())
+                weight = examples[0].get("validation_weight", 1.0)
+                weighted_count += count * weight
+                flow_sum += loss.item() * count * weight
+                error = np.subtract(predictions[mask], actions[mask], dtype=np.float64)
+                action_sum += np.square(error).sum() * weight
+                valid_elements += count
+                samples += len(examples)
+                if batch_no % 100 == 0 and (not dist.is_initialized() or dist.get_rank() == 0):
+                    print(f"[validation] rank 0: {batch_no}/{len(dataloader)} batches", flush=True)
+    finally:
+        model.train(was_training)
+
+    totals = torch.tensor([flow_sum, action_sum, weighted_count, valid_elements, samples], device=device, dtype=torch.float64)
+    if dist.is_initialized():
+        dist.all_reduce(totals)
+    flow_sum, action_sum, weighted_count, valid_elements, samples = totals.tolist()
+    if samples != len(dataloader.dataset) or valid_elements == 0:
+        raise ValueError(f"Incomplete PIM validation: evaluated {int(samples)} of {len(dataloader.dataset)} samples "
+                         f"with {int(valid_elements)} valid elements")
+    if not np.isfinite([flow_sum, action_sum]).all():
+        raise FloatingPointError("PIM validation produced a non-finite metric")
+    return {
+        "val/flow_loss": flow_sum / weighted_count,
+        "val/action_mse": action_sum / weighted_count,
+        "val/valid_elements": int(valid_elements),
+        "val/samples": int(samples),
+    }
+
+
 class VLATrainer(TrainerUtils):
-    def __init__(self, cfg, model, vla_train_dataloader, optimizer, lr_scheduler, accelerator):
+    def __init__(self, cfg, model, vla_train_dataloader, optimizer, lr_scheduler, accelerator, validation_dataloader=None):
         self.config = cfg
         self.model = model
         self.vla_train_dataloader = vla_train_dataloader
+        self.validation_dataloader = validation_dataloader
         self.optimizer = optimizer
         self.lr_scheduler = lr_scheduler
         self.accelerator = accelerator
@@ -253,7 +317,7 @@ class VLATrainer(TrainerUtils):
 
     def _log_metrics(self, metrics):
         """Record training metrics."""
-        if self.completed_steps % self.config.trainer.logging_frequency:
+        if self.completed_steps % self.config.trainer.logging_frequency and "val/samples" not in metrics:
             return
         device = self.accelerator.device
         peak_fraction = torch.tensor(torch.cuda.max_memory_reserved(device) / torch.cuda.get_device_properties(device).total_memory,
@@ -347,7 +411,7 @@ class VLATrainer(TrainerUtils):
                     self._save_checkpoint()
                     raise RuntimeError('Action decoder collapsed in two consecutive health checks; stopping')
 
-            step_metrics['timing/optimizer_step'] = time.perf_counter() - optimizer_started
+            step_metrics['timing/optimizer_step'] = time.perf_counter() - optimizer_started - step_metrics.get("timing/validation", 0)
             step_metrics["timing/data"] = t_end_data - t_start_data
             step_metrics["timing/model"] = t_end_model - t_start_model
             self._log_metrics(step_metrics)
@@ -367,8 +431,21 @@ class VLATrainer(TrainerUtils):
 
         self._finalize_training()
 
-    def eval_action_model(self, step_metrics: dict = None) -> float:
-        """Run simple action-eval on current batch and attach score to metrics."""
+    def eval_action_model(self, step_metrics: dict = None) -> dict:
+        if step_metrics is None:
+            step_metrics = {}
+        if self.validation_dataloader is not None:
+            started = time.perf_counter()
+            metrics = evaluate_pim(
+                _unwrap_model(self.accelerator, self.model), self.validation_dataloader,
+                self.accelerator.device, self.config.datasets.vla_data.get("seed", 42),
+            )
+            step_metrics.update(metrics)
+            step_metrics["timing/validation"] = time.perf_counter() - started
+            return step_metrics
+
+        if self.config.datasets.vla_data.get("validation_fraction") == 0:
+            return step_metrics
         examples = self._get_next_batch()
         if self.frame_order is not None:
             # Evaluation must not consume a scheduled training batch.
@@ -475,6 +552,15 @@ def main(cfg, *, dedicated_process=False) -> None:
     configure_training_infra(cfg)
     vla = build_framework(cfg)
     vla_train_dataloader = prepare_data(cfg=cfg, accelerator=accelerator, output_dir=output_dir)
+    validation_dataloader = None
+    data = cfg.datasets.vla_data
+    if data.dataset_py == "v00_eef_lerobot" and data.get("validation_fraction", 0) > 0:
+        interval = cfg.trainer.get("eval_interval")
+        if type(interval) is not int or interval < 1:
+            raise ValueError("Held-out PIM validation requires trainer.eval_interval to be a positive integer")
+        from starVLA.dataloader.v00_sampling import build_pim_validation_dataloader
+
+        validation_dataloader = build_pim_validation_dataloader(vla_train_dataloader, output_dir, accelerator)
     optimizer, lr_scheduler = setup_optimizer_and_scheduler(model=vla, cfg=cfg)
 
     trainer = VLATrainer(
@@ -484,6 +570,7 @@ def main(cfg, *, dedicated_process=False) -> None:
         optimizer=optimizer,
         lr_scheduler=lr_scheduler,
         accelerator=accelerator,
+        validation_dataloader=validation_dataloader,
     )
 
     trainer.prepare_training()

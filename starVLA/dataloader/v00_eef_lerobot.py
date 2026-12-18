@@ -879,6 +879,11 @@ def source_settings(data_cfg):
         settings['segment_version'] = 1
     if data_cfg.get('stats_weighting') is not None:
         settings['stats_weighting'] = _weighting_settings(data_cfg)
+    fraction = data_cfg.get('validation_fraction', 0)
+    if fraction:
+        if 'stats_weighting' not in settings or not 0 < fraction < 1:
+            raise ValueError('Held-out validation requires training_anchors and a fraction in (0, 1)')
+        settings['validation_fraction'] = float(fraction)
     return settings
 
 
@@ -1039,6 +1044,7 @@ def plan(data_cfg, work_dir, workers=32):
                 meta['episode_source'] = source.get('episode_source') or 'meta'
                 if 'stats_weighting' in settings:
                     meta['stats_weight'] = float(source.get('weight', 1.0))
+                    meta['validation_key'] = [source['name'], str(Path(meta['root']).relative_to(source['path']))]
                     if meta['root'] in exclusions:
                         meta['stats_bad_ranges'] = exclusions[meta['root']]
             if source.get('segments_dir'):
@@ -1292,6 +1298,10 @@ def finalize(data_root_dir, work_dir, num_shards=1):
     if 'stats_weighting' in settings:
         subsets = [m for source in sources for m in source['subsets']]
         index['train_anchors'] = sum(m['train_anchors'] for m in subsets)
+        index['validation_episode_count'] = sum(len(m['validation_episodes']) for m in subsets)
+        index['validation_frames'] = sum(hi - lo for m in subsets for _, lo, hi, _ in m['validation_ranges'])
+        if settings.get('validation_fraction') and not index['validation_frames']:
+            raise ValueError('No valid held-out action chunks')
     # Files of sub-datasets that left the version (or failed) and leftovers of killed writers.
     lowdim_dir = cache / LOWDIM_DIR
     keep = {p.name for m in (results[j]['meta'] for j in kept) for p in lowdim_paths(m, lowdim_dir)}
@@ -1387,6 +1397,22 @@ class V00EEFMixture(Dataset):
         self.loaded.move_to_end(key)
         return self.loaded[key]
 
+    def validation_sample(self, si, ji, span, offset):
+        # The range stores both original video frames and compact lowdim row numbers.
+        episode, start, stop, base = span
+        frame = start + offset
+        if not start <= frame < stop:
+            raise IndexError('Invalid held-out frame offset')
+        source = self.sources[si]
+        read_video = partial(self.video_reader.read, source=source['name'], index=frame, attempt=1)
+        opts = dict(self.opts, training=False, read_video=read_video)
+        sample = self.subset(si, ji).sample(None, self.horizon, self.stats, opts, base + offset)
+        if sample is None or (sample['episode_index'], sample['frame_index']) != (episode, frame):
+            raise ValueError('Validation index does not match the cached episode')
+        sample['source'] = source['name']
+        sample['validation_weight'] = source['subsets'][ji]['stats_weight']
+        return sample
+
     def __getitem__(self, index):
         index = int(index)
         order = self.frame_order
@@ -1395,7 +1421,9 @@ class V00EEFMixture(Dataset):
             si, ji, g = order.location(index)
         rng = np.random.default_rng([self.seed, index])
         error = None
-        weighted = 'train_anchors' in self.index and order is not None
+        weighted = 'train_anchors' in self.index
+        if weighted and order is None:
+            raise ValueError('Read held-out samples through the PIM validation loader')
         for attempt in range(1, 21):
             # Retry once, then replace only from the same source's allowed training starts.
             if weighted and attempt > 2:

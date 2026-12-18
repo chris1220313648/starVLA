@@ -6,6 +6,7 @@ from fractions import Fraction
 from functools import lru_cache
 import hashlib
 from itertools import accumulate
+import json
 import math
 import os
 from pathlib import Path
@@ -15,6 +16,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 import torch.distributed as dist
+from torch.utils.data import DataLoader, Dataset
 
 
 def _exclude_video(keep, meta, episodes, ends, ranges):
@@ -36,9 +38,18 @@ def _exclude_video(keep, meta, episodes, ends, ranges):
 
 
 def prepare_anchors(meta, arrays, settings):
+    """Split by original episode, keeping physical mmap coordinates for both splits."""
     limit = settings['max_episodes_per_subset'] or None
     lengths = arrays['length'][:limit]
     ends = lengths.cumsum()
+    ids = arrays['episode_index'][:limit]
+    seed = settings['seed'] if settings['seed'] is not None else 42
+    key = json.dumps([seed, *meta.pop('validation_key')], ensure_ascii=False).encode() + b'\0'
+    threshold = int(settings.get('validation_fraction', 0) * (1 << 64))
+    held = {int(ep) for ep in np.unique(ids) if threshold and
+            int.from_bytes(hashlib.sha256(key + str(int(ep)).encode()).digest()[:8], 'big') < threshold}
+    meta['validation_episodes'] = sorted(held)
+    ranges = meta['validation_ranges'] = []
     keep = np.ones(int(lengths.sum()), dtype=bool)
     if meta.get('stats_bad_ranges'):
         _exclude_video(keep, meta, arrays, ends, meta['stats_bad_ranges'])
@@ -47,11 +58,19 @@ def prepare_anchors(meta, arrays, settings):
     tail = int(meta['action_source'] == 'next_state')
     horizon = int(settings['action_horizon'])
     natural = arrays.get('natural_end')
-    for i, (length, end) in enumerate(zip(lengths, ends)):
+    offsets = arrays.get('frame_offset')
+    for i, (episode, length, end) in enumerate(zip(ids, lengths, ends)):
         base = end - length
         required = 1 if natural is None or natural[i] else horizon
         stop = max(base, end - tail - required + 1)
         keep[stop:end] = False
+        if episode in held:
+            # Store only contiguous, readable validation starts, in original frame numbers.
+            offset = int(offsets[i]) if offsets is not None else 0
+            edges = np.flatnonzero(np.diff(np.r_[False, keep[base:stop], False]))
+            for lo, hi in edges.reshape(-1, 2):
+                ranges.append([int(episode), offset + int(lo), offset + int(hi), int(base + lo)])
+            keep[base:stop] = False
     # One bit per physical row. The sampler and statistics consume the exact same mask.
     arrays['train_mask'] = np.packbits(keep)
     meta['train_anchors'] = int(keep.sum())
@@ -214,3 +233,72 @@ class WeightedFrameOrder:
         ends = self.ends[si]
         ji = bisect.bisect_right(ends, g)
         return si, ji, g - (ends[ji - 1] if ji else 0)
+
+
+class _ValidationSamples(Dataset):
+    """All held-out starts in index order, stored as half-open ranges rather than individual frames."""
+    def __init__(self, mixture):
+        self.mixture = mixture
+        self.spans, self.ends, self.source_ends = [], [], []
+        count = 0
+        for si, source in enumerate(mixture.sources):
+            for ji, meta in enumerate(source['subsets']):
+                for span in meta['validation_ranges']:
+                    count += span[2] - span[1]
+                    self.spans.append((si, ji, span))
+                    self.ends.append(count)
+            self.source_ends.append(count)
+        if not count or count != mixture.index['validation_frames']:
+            raise ValueError('Held-out ranges disagree with the validation frame count')
+
+    def __len__(self):
+        return self.ends[-1]
+
+    def __getitem__(self, index):
+        i = bisect.bisect_right(self.ends, index)
+        si, ji, span = self.spans[i]
+        offset = index - (self.ends[i - 1] if i else 0)
+        sample = self.mixture.validation_sample(si, ji, span, offset)
+        sample['validation_index'] = index
+        return sample
+
+    def save_manifest(self, output_dir):
+        from .v00_eef_lerobot import write_atomic
+
+        manifest = {
+            'index_fingerprint': self.mixture.index['fingerprint'], 'seed': self.mixture.seed,
+            'source_names': [source['name'] for source in self.mixture.sources],
+            'subset_roots': {f'{si}/{ji}': self.mixture.sources[si]['subsets'][ji]['root']
+                             for si, ji, _ in self.spans},
+            'columns': ['source_index', 'subset_index', 'episode_index', 'frame_start', 'frame_stop'],
+            'ranges': [[si, ji, ep, lo, hi] for si, ji, (ep, lo, hi, _) in self.spans],
+            'num_samples': len(self),
+        }
+        path = Path(output_dir) / 'validation_samples.json'
+        if path.exists():
+            if json.loads(path.read_text()) != manifest:
+                raise ValueError(f'Validation ranges differ from the saved manifest: {path}')
+        else:
+            write_atomic(path, json.dumps(manifest) + '\n')
+
+
+def build_pim_validation_dataloader(train_dataloader, output_dir, accelerator):
+    """Shard the complete validation set once, without padding or dropping partial batches."""
+    mixture = train_dataloader.dataset
+    dataset = _ValidationSamples(mixture)
+    if accelerator.process_index == 0:
+        dataset.save_manifest(output_dir)
+    rank, world = accelerator.process_index, accelerator.num_processes
+    # Keep batches within a source so its weight also applies to the model's scalar flow loss.
+    batches = []
+    start = 0
+    stride = train_dataloader.batch_size * world
+    for end in dataset.source_ends:
+        batches.extend(range(i, min(i + stride, end), world)
+                       for i in range(start + (rank - start) % world, end, stride))
+        start = end
+    return DataLoader(
+        dataset, batch_sampler=batches, collate_fn=train_dataloader.collate_fn,
+        num_workers=min(train_dataloader.num_workers, len(batches)), pin_memory=train_dataloader.pin_memory,
+        generator=torch.Generator().manual_seed(mixture.seed),
+    )
