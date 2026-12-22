@@ -78,6 +78,10 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
                 processor.tokenizer.padding_side = "left"
                 collate_fn = partial(collate_history_training, processor=processor, cot_prompt=cfg.framework.cot_prompt,
                                      template=vla_dataset_cfg.get("CoT_prompt", "{instruction}"))
+        native_resize = vla_dataset_cfg.get("qwen_native_resize", False)
+        if native_resize and (cfg.framework.name != "Qwen3VLPI05" or
+                              not vla_dataset_cfg.get("preprocess_pim_multiview", False)):
+            raise ValueError("qwen_native_resize requires Qwen3VLPI05 with preprocess_pim_multiview")
         if vla_dataset_cfg.get("preprocess_pim_multiview", False):
             from transformers import AutoProcessor
             from starVLA.model.modules.vlm.GroundingPI import collate_pim_multiview
@@ -97,6 +101,10 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
                 raise ValueError("preprocess_pim_multiview requires standard continuous-state PIM multiview training")
             processor = AutoProcessor.from_pretrained(cfg.framework.qwenvl.base_vlm, trust_remote_code=True)
             processor.tokenizer.padding_side = "left"
+            if native_resize:
+                from starVLA.model.modules.vlm.QWen3VL import configure_pim_image_processor
+
+                configure_pim_image_processor(processor, vla_dataset_cfg)
             if resolve_infra(cfg).uint8_processor:
                 processor.image_processor = rgb8_processor(processor.image_processor)
             collate_fn = partial(collate_pim_multiview, processor=processor,

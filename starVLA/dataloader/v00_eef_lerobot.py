@@ -806,8 +806,9 @@ class Subset:
             # Natural aspect ratio per view; views the robot does not have are left out.
             kept = [(VIEW_LABELS[view], image) for view, image in zip(VIEWS, frames) if image is not None]
             labels = [opts['image_label_format'].format(index=i + 1, view=label) for i, (label, _) in enumerate(kept)]
-            images = [resize_to_grid(Image.fromarray(image).convert('RGB'), opts['image_factor'], opts['image_max_pixels'])
-                      for _, image in kept]
+            images = [Image.fromarray(image).convert('RGB') for _, image in kept]
+            if not opts.get('qwen_native_resize', False):
+                images = [resize_to_grid(image, opts['image_factor'], opts['image_max_pixels']) for image in images]
         else:
             labels, images = None, [compose_image(frames)]
         jitter = opts['color_jitter']
@@ -1337,10 +1338,11 @@ class V00EEFMixture(Dataset):
         self.horizon = int(data_cfg.get('action_horizon', 32))
         self.seed = int(data_cfg.get('seed', 42))
         # image_input_mode: composite = one 320x384 canvas; multi_view = one natural-aspect image
-        # per available view, resized by ``resize_to_grid`` and labeled in the prompt.
+        # per available view. Qwen can own resizing so it sees the original RGB pixels.
         self.opts = dict(representation=self.index['action_representation'], training=training,
                          color_jitter=float(data_cfg.get('color_jitter', 0.0)),
                          image_input_mode=str(data_cfg.get('image_input_mode', 'composite')),
+                         qwen_native_resize=data_cfg.get('qwen_native_resize', False),
                          image_factor=int(data_cfg.get('image_factor', 28)),
                          image_max_pixels=int(data_cfg.get('image_max_pixels', 50176)),
                          image_label_format=str(data_cfg.get('image_label_format', DEFAULT_IMAGE_LABEL_FORMAT)))

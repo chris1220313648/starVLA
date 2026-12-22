@@ -20,7 +20,23 @@ from starVLA.model.modules.vlm.GroundingPI import (
     GroundingPIInterface, groundingpi_action_prompt as action_prompt,
 )
 
-__all__ = ["Qwen3VLPIMInterface", "action_prompt"]
+__all__ = ["Qwen3VLPIMInterface", "action_prompt", "configure_pim_image_processor"]
+
+
+def configure_pim_image_processor(processor, data_cfg):
+    """Apply the same per-view area limits to the training and inference processors."""
+    if not data_cfg.get("qwen_native_resize", False):
+        return processor
+    image = processor.image_processor
+    factor = image.patch_size * image.merge_size
+    if data_cfg.get("image_factor") != factor:
+        raise ValueError(f"image_factor must match Qwen patch_size * merge_size ({factor})")
+    minimum = image.size["shortest_edge"]  # Native per-view pixel area from the checkpoint.
+    maximum = data_cfg.get("image_max_pixels")
+    if type(maximum) is not int or maximum < minimum:
+        raise ValueError(f"image_max_pixels must be at least Qwen's native minimum ({minimum})")
+    image.size = {"shortest_edge": minimum, "longest_edge": maximum}
+    return processor
 
 
 class Qwen3VLPIMInterface(nn.Module):
@@ -35,6 +51,7 @@ class Qwen3VLPIMInterface(nn.Module):
             attn_implementation=cfg.get("attn_implementation", "flash_attention_2"),
         )
         self.processor = AutoProcessor.from_pretrained(cfg.base_vlm)
+        configure_pim_image_processor(self.processor, config.datasets.vla_data)
         self.processor.tokenizer.padding_side = "left"
         # One hidden size for shared code, as for the other Qwen interfaces.
         self.model.config.hidden_size = self.model.config.text_config.hidden_size
