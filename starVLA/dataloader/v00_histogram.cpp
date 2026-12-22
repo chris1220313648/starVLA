@@ -1,4 +1,4 @@
-// Dense float64 accumulation for PIM 0.4. Binning matches v00_histogram.bin_ids.
+// Dense float64 accumulation for PIM. Binning matches v00_histogram.bin_ids.
 // xyz and gripper are taken from the target. For rotation use columns 0 and 1
 // of R_target @ R_reference.T, in column-major rot6d order.
 #include <cstdint>

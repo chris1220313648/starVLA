@@ -49,7 +49,7 @@ from starVLA.model.pim_infra import configure_training_infra
 from starVLA.model.framework.share_tools import apply_config_compat
 from starVLA.training.trainer_utils.config_tracker import AccessTrackedConfig, wrap_config
 from starVLA.training.trainer_utils.batch_size import resolve_batch_size, validate_deepspeed_batch_size
-from starVLA.training.trainer_utils.checkpoint import TrainingState, check_pim_run, uses_pim_checkpoints
+from starVLA.training.trainer_utils.checkpoint import TrainingState, check_pim_run
 from starVLA.training.trainer_utils.experiment_logger import ExperimentLogger
 from starVLA.training.trainer_utils.trainer_tools import TrainerUtils, normalize_dotlist_args, setup_optimizer_and_scheduler
 
@@ -215,10 +215,9 @@ class VLATrainer(TrainerUtils):
 
         self.completed_steps = 0
         self.micro_batch_size = vla_train_dataloader.batch_size
-        self.training_state = None
-        self.full_resume = uses_pim_checkpoints(cfg) and cfg.trainer.get("is_resume", False)
+        self.is_resume = cfg.trainer.get("is_resume", False)
         self.attempt_dir = Path(cfg.output_dir)
-        if self.full_resume and os.environ.get("PIM_ATTEMPT_ID"):
+        if self.is_resume and os.environ.get("PIM_ATTEMPT_ID"):
             self.attempt_dir = self.attempt_dir / "attempts" / os.environ["PIM_ATTEMPT_ID"]
 
     def prepare_training(self):
@@ -226,15 +225,13 @@ class VLATrainer(TrainerUtils):
         seed = self.config.seed + rank if hasattr(self.config, "seed") else rank + 3047
         set_seed(seed)
 
-        # Save config snapshots upfront so that even if a later setup step
-        # (ckpt load / DeepSpeed init / dataloader build) crashes, the
-        # produced run dir is still introspectable / from_pretrained-able.
-        if self.full_resume:
-            self.checkpoint_dir = os.path.join(self.config.output_dir, "checkpoints")
-        else:
+        if not self.is_resume:
             self._save_initial_configs()
-            self._init_checkpointing()
-            self._adjust_lr_scheduler_for_resume()
+            pretrained = self.config.trainer.get("pretrained_checkpoint")
+            if pretrained:
+                self.model = self.load_pretrained_backbones(
+                    self.model, pretrained, reload_modules=self.config.trainer.get("reload_modules")
+                )
 
         freeze_modules = (
             self.config.trainer.freeze_modules
@@ -251,75 +248,26 @@ class VLATrainer(TrainerUtils):
             self.vla_train_dataloader,
         )
 
-        if self.accelerator.distributed_type == DistributedType.DEEPSPEED:
-            validate_deepspeed_batch_size(self.model, self.config, self.accelerator.num_processes)
-        if uses_pim_checkpoints(self.config):
-            self.training_state = TrainingState(
-                self.config, self.model, self.lr_scheduler, self.vla_train_dataloader.dataset
-            )
-            if self.full_resume:
-                self.completed_steps = self.training_state.restore()
-                self.accelerator.print(f"Restored full training state at step {self.completed_steps}")
-                if self.accelerator.is_main_process and self.attempt_dir != Path(self.config.output_dir):
-                    OmegaConf.save(self.config, self.attempt_dir / "config.full.yaml", resolve=True)
+        validate_deepspeed_batch_size(self.model, self.config, self.accelerator.num_processes)
+        self.training_state = TrainingState(
+            self.config, self.model, self.lr_scheduler, self.vla_train_dataloader.dataset
+        )
+        if self.is_resume:
+            self.completed_steps = self.training_state.restore()
+            self.accelerator.print(f"Restored full training state at step {self.completed_steps}")
+            if self.accelerator.is_main_process and self.attempt_dir != Path(self.config.output_dir):
+                OmegaConf.save(self.config, self.attempt_dir / "config.full.yaml", resolve=True)
         self.experiment_logger = ExperimentLogger(self.config, self.accelerator, training_state=self.training_state)
         _training_barrier(self.accelerator)
 
-    def _init_checkpointing(self):
-        """Initialize checkpoint directory and handle checkpoint loading."""
-        self.checkpoint_dir = os.path.join(self.config.output_dir, "checkpoints")
-        os.makedirs(self.checkpoint_dir, exist_ok=True)
-
-        pretrained_checkpoint = getattr(self.config.trainer, "pretrained_checkpoint", None)
-        is_resume = getattr(self.config.trainer, "is_resume", False)
-        self.resume_from_checkpoint = pretrained_checkpoint
-
-        if is_resume:
-            resume_from_checkpoint, self.completed_steps = self._get_latest_checkpoint(self.checkpoint_dir)
-            if resume_from_checkpoint:
-                self.resume_from_checkpoint = resume_from_checkpoint
-                self.model = self.load_pretrained_backbones(self.model, self.resume_from_checkpoint, reload_modules=None)
-                logger.info(
-                    f"Resuming training from checkpoint: {self.resume_from_checkpoint}, steps: {self.completed_steps}"
-                )
-                return
-
-            logger.warning(f"No valid checkpoint found in {self.checkpoint_dir}. Starting training from scratch.")
-            self.completed_steps = 0
-
-        if pretrained_checkpoint:
-            reload_modules = getattr(self.config.trainer, "reload_modules", None)
-            self.model = self.load_pretrained_backbones(self.model, pretrained_checkpoint, reload_modules=reload_modules)
-            self.completed_steps = 0
-            self.resume_from_checkpoint = pretrained_checkpoint
-            logger.info(f"Loaded pretrained checkpoint: {pretrained_checkpoint}, steps: {self.completed_steps}")
-        else:
-            logger.info("No pretrained checkpoint provided. Starting training from scratch.")
-            self.completed_steps = 0
-
-    def _adjust_lr_scheduler_for_resume(self):
-        """Adjust LR scheduler state after resuming from non-zero steps."""
-        if self.completed_steps > 0:
-            logger.info(f"Adjusting LR scheduler for resume from step {self.completed_steps}")
-            for _ in range(self.completed_steps):
-                self.lr_scheduler.step()
-            logger.info(
-                f"LR scheduler adjusted to step {self.completed_steps}, current LR: {self.lr_scheduler.get_last_lr()}"
-            )
-
-    def _load_checkpoint(self, checkpoint_path):
-        """Load checkpoint."""
-        self.accelerator.load_state(checkpoint_path)
-        self.accelerator.print(f"Resumed from checkpoint: {checkpoint_path}")
-
     def _save_checkpoint(self, pending_metrics=None, *, diagnostic=False):
         save_format = getattr(self.config.trainer, "save_format", "pt")
-        checkpoint_path = os.path.join(self.checkpoint_dir, f"steps_{self.completed_steps}")
+        checkpoint_path = os.path.join(self.training_state.root, f"steps_{self.completed_steps}")
 
         def save_weights():
             return _save_weights(_get_state_dict(self.accelerator, self.model), checkpoint_path + "_", save_format)
 
-        if self.training_state and not diagnostic:
+        if not diagnostic:
             self.training_state.save(self.completed_steps, save_weights, pending_metrics)
         elif self.accelerator.is_main_process:
             save_weights()
@@ -330,7 +278,7 @@ class VLATrainer(TrainerUtils):
                 f.write(json.dumps(summary_data) + "\n")
             self.accelerator.print(f"✅ Checkpoint saved at {checkpoint_path}")
 
-            if isinstance(self.config, AccessTrackedConfig) and not self.full_resume:
+            if isinstance(self.config, AccessTrackedConfig) and not self.is_resume:
                 logger.info("📊 Saving accessed configuration...")
                 output_dir = Path(self.config.output_dir)
                 self.config.save_accessed_config(output_dir / "config.yaml", use_original_values=False)
@@ -383,8 +331,8 @@ class VLATrainer(TrainerUtils):
         # every submodule so dropout and gradient checkpointing work in training.
         self.model.train()
         self._log_training_config()
-        restore_rng = self.full_resume
-        if self.full_resume:
+        restore_rng = self.is_resume
+        if self.is_resume:
             pending = self.training_state.pending_validation()
             if pending is not None:
                 self._log_metrics(self._checkpoint_validation(pending))
@@ -429,8 +377,6 @@ class VLATrainer(TrainerUtils):
 
             eval_due = self.completed_steps % self.config.trainer.eval_interval == 0
             save_due = self.completed_steps % self.config.trainer.save_interval == 0
-            if eval_due and not self.training_state:
-                step_metrics = self.eval_action_model(step_metrics)
 
             health_interval = self.config.trainer.get('health_check_interval', 0)
             if health_interval and (self.completed_steps == 1 or self.completed_steps % health_interval == 0):
@@ -449,16 +395,13 @@ class VLATrainer(TrainerUtils):
             step_metrics['timing/optimizer_step'] = time.perf_counter() - optimizer_started - step_metrics.get("timing/validation", 0)
             step_metrics["timing/data"] = t_end_data - t_start_data
             step_metrics["timing/model"] = t_end_model - t_start_model
-            validate = self.training_state and eval_due and self.validation_dataloader is not None
-            if self.training_state and save_due:
+            validate = eval_due and self.validation_dataloader is not None
+            if save_due:
                 self._save_checkpoint(step_metrics if validate else None)
             if validate:
                 step_metrics = self._checkpoint_validation(step_metrics) if save_due else self.eval_action_model(step_metrics)
             self._log_metrics(step_metrics)
             optimizer_started = time.perf_counter()
-
-            if save_due and not self.training_state:
-                self._save_checkpoint()
 
             if self.completed_steps == freeze_step and gc.isenabled():
                 # Dedicated training ranks keep the warmed-up heap until process exit.
@@ -594,8 +537,7 @@ def main(cfg, *, dedicated_process=False) -> None:
     resolve_batch_size(cfg, accelerator.num_processes)
     configure_gradient_accumulation(cfg, accelerator)
 
-    if uses_pim_checkpoints(cfg):
-        check_pim_run(cfg, accelerator)
+    check_pim_run(cfg, accelerator)
 
     output_dir = setup_directories(cfg=cfg)
     if cfg.framework.get("knowledge_insulation", False):

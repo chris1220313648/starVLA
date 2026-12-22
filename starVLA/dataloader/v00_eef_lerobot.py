@@ -1460,7 +1460,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('command', choices=('plan', 'build', 'finalize'))
     parser.add_argument('--config-yaml', required=True)
-    parser.add_argument('--data-root-dir', required=True, help='Data version directory, e.g. playground/Datasets/lowdim/pim_0.0')
+    parser.add_argument('--data-root-dir', required=True, help='Data version directory, e.g. playground/Datasets/lowdim/<version>')
     parser.add_argument('--work-dir', required=True, help='Scratch directory of this launch, shared by all nodes')
     parser.add_argument('--workers', type=int, default=None, help='build: processes (default: CPUs / threads)')
     parser.add_argument('--threads', type=int, default=4, help='build: parquet shards read in parallel per process')

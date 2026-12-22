@@ -37,7 +37,6 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
 
     if dataset_py in ("lerobot_datasets", "robotwin_eef", "robotwin_eef_lerobot", "robodojo_eef_lerobot", "v00_eef_lerobot"):
         from starVLA.training.trainer_utils.batch_size import resolve_batch_size
-        from starVLA.training.trainer_utils.checkpoint import uses_pim_checkpoints
 
         vla_dataset_cfg = cfg.datasets.vla_data
         batch_size = resolve_batch_size(cfg, dist.get_world_size() if dist.is_initialized() else 1)
@@ -119,7 +118,7 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
         )
         if not dist.is_initialized() or dist.get_rank() == 0:
             output_dir = Path(cfg.output_dir)
-            if not (uses_pim_checkpoints(cfg) and cfg.trainer.get("is_resume")):
+            if not cfg.trainer.get("is_resume"):
                 vla_dataset.save_dataset_statistics(output_dir / "dataset_statistics.json")
         return vla_train_dataloader
     elif dataset_py == "vlm_datasets":

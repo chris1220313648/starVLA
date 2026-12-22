@@ -17,22 +17,23 @@ from accelerate.utils import DistributedType, set_seed
 from omegaconf import OmegaConf
 
 
-def uses_pim_checkpoints(cfg):
-    """The PIM launcher supplies an attempt ID. Also support launching the 0.4 YAML directly."""
-    return bool(os.environ.get("PIM_ATTEMPT_ID")) or Path(cfg.get("config_yaml") or "").parent.name == "pim_0.4"
-
-
 def check_pim_run(cfg, accelerator):
     """Reject an invalid launch before creating files or loading the model."""
     data = cfg.datasets.vla_data
     if accelerator.distributed_type != DistributedType.DEEPSPEED or "global_batch_size" not in data:
         raise ValueError("Full training state requires DeepSpeed and global_batch_size")
+    if data.get("sampling") != "weighted_without_replacement":
+        raise ValueError("Full training state requires weighted_without_replacement sampling")
+    if not cfg.get("run_id"):
+        raise ValueError("Set run_id before starting or resuming a training run")
     run = Path(cfg.run_root_dir) / cfg.run_id
     latest = run / "checkpoints/latest.json"
     if not cfg.trainer.get("is_resume"):
         if (run / "config.full.yaml").exists() or latest.exists():
             raise FileExistsError(f"Existing training run: {run}. Use --trainer.is_resume true")
         return
+    if not latest.is_file():
+        raise FileNotFoundError(f"Cannot resume without a full training state: {latest}")
     saved = json.loads(latest.read_text())["signature"]
     if saved["global_batch_size"] != data.global_batch_size:
         raise ValueError("global_batch_size must match the original run")
