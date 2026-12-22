@@ -49,6 +49,7 @@ from starVLA.model.pim_infra import configure_training_infra
 from starVLA.model.framework.share_tools import apply_config_compat
 from starVLA.training.trainer_utils.config_tracker import AccessTrackedConfig, wrap_config
 from starVLA.training.trainer_utils.batch_size import resolve_batch_size, validate_deepspeed_batch_size
+from starVLA.training.trainer_utils.checkpoint import TrainingState, check_pim_run, uses_pim_checkpoints
 from starVLA.training.trainer_utils.experiment_logger import ExperimentLogger
 from starVLA.training.trainer_utils.trainer_tools import TrainerUtils, normalize_dotlist_args, setup_optimizer_and_scheduler
 
@@ -214,6 +215,11 @@ class VLATrainer(TrainerUtils):
 
         self.completed_steps = 0
         self.micro_batch_size = vla_train_dataloader.batch_size
+        self.training_state = None
+        self.full_resume = uses_pim_checkpoints(cfg) and cfg.trainer.get("is_resume", False)
+        self.attempt_dir = Path(cfg.output_dir)
+        if self.full_resume and os.environ.get("PIM_ATTEMPT_ID"):
+            self.attempt_dir = self.attempt_dir / "attempts" / os.environ["PIM_ATTEMPT_ID"]
 
     def prepare_training(self):
         rank = dist.get_rank() if dist.is_initialized() else 0
@@ -223,10 +229,12 @@ class VLATrainer(TrainerUtils):
         # Save config snapshots upfront so that even if a later setup step
         # (ckpt load / DeepSpeed init / dataloader build) crashes, the
         # produced run dir is still introspectable / from_pretrained-able.
-        self._save_initial_configs()
-
-        self._init_checkpointing()
-        self._adjust_lr_scheduler_for_resume()
+        if self.full_resume:
+            self.checkpoint_dir = os.path.join(self.config.output_dir, "checkpoints")
+        else:
+            self._save_initial_configs()
+            self._init_checkpointing()
+            self._adjust_lr_scheduler_for_resume()
 
         freeze_modules = (
             self.config.trainer.freeze_modules
@@ -245,7 +253,16 @@ class VLATrainer(TrainerUtils):
 
         if self.accelerator.distributed_type == DistributedType.DEEPSPEED:
             validate_deepspeed_batch_size(self.model, self.config, self.accelerator.num_processes)
-        self.experiment_logger = ExperimentLogger(self.config, self.accelerator)
+        if uses_pim_checkpoints(self.config):
+            self.training_state = TrainingState(
+                self.config, self.model, self.lr_scheduler, self.vla_train_dataloader.dataset
+            )
+            if self.full_resume:
+                self.completed_steps = self.training_state.restore()
+                self.accelerator.print(f"Restored full training state at step {self.completed_steps}")
+                if self.accelerator.is_main_process and self.attempt_dir != Path(self.config.output_dir):
+                    OmegaConf.save(self.config, self.attempt_dir / "config.full.yaml", resolve=True)
+        self.experiment_logger = ExperimentLogger(self.config, self.accelerator, training_state=self.training_state)
         _training_barrier(self.accelerator)
 
     def _init_checkpointing(self):
@@ -295,19 +312,25 @@ class VLATrainer(TrainerUtils):
         self.accelerator.load_state(checkpoint_path)
         self.accelerator.print(f"Resumed from checkpoint: {checkpoint_path}")
 
-    def _save_checkpoint(self):
-        """Save current training state."""
-        if self.accelerator.is_main_process:
-            save_format = getattr(self.config.trainer, "save_format", "pt")
-            checkpoint_path = os.path.join(self.checkpoint_dir, f"steps_{self.completed_steps}")
-            _save_weights(_get_state_dict(self.accelerator, self.model), checkpoint_path + "_", save_format)
+    def _save_checkpoint(self, pending_metrics=None, *, diagnostic=False):
+        save_format = getattr(self.config.trainer, "save_format", "pt")
+        checkpoint_path = os.path.join(self.checkpoint_dir, f"steps_{self.completed_steps}")
 
+        def save_weights():
+            return _save_weights(_get_state_dict(self.accelerator, self.model), checkpoint_path + "_", save_format)
+
+        if self.training_state and not diagnostic:
+            self.training_state.save(self.completed_steps, save_weights, pending_metrics)
+        elif self.accelerator.is_main_process:
+            save_weights()
+
+        if self.accelerator.is_main_process:
             summary_data = {"steps": self.completed_steps}
             with open(os.path.join(self.config.output_dir, "summary.jsonl"), "a") as f:
                 f.write(json.dumps(summary_data) + "\n")
             self.accelerator.print(f"✅ Checkpoint saved at {checkpoint_path}")
 
-            if isinstance(self.config, AccessTrackedConfig):
+            if isinstance(self.config, AccessTrackedConfig) and not self.full_resume:
                 logger.info("📊 Saving accessed configuration...")
                 output_dir = Path(self.config.output_dir)
                 self.config.save_accessed_config(output_dir / "config.yaml", use_original_values=False)
@@ -360,7 +383,13 @@ class VLATrainer(TrainerUtils):
         # every submodule so dropout and gradient checkpointing work in training.
         self.model.train()
         self._log_training_config()
-        self._create_data_iterators()
+        restore_rng = self.full_resume
+        if self.full_resume:
+            pending = self.training_state.pending_validation()
+            if pending is not None:
+                self._log_metrics(self._checkpoint_validation(pending))
+        if self.completed_steps < self.config.trainer.max_train_steps:
+            self._create_data_iterators()
         progress_bar = tqdm(
             total=self.config.trainer.max_train_steps,
             initial=self.completed_steps,
@@ -372,6 +401,10 @@ class VLATrainer(TrainerUtils):
         while self.completed_steps < self.config.trainer.max_train_steps:
             t_start_data = time.perf_counter()
             batch_vla = self._get_next_batch()
+            if restore_rng:
+                # Accelerate lazily constructs the PyTorch iterator on the first next().
+                self.training_state.restore_rng()
+                restore_rng = False
             t_end_data = time.perf_counter()
 
             t_start_model = time.perf_counter()
@@ -394,7 +427,9 @@ class VLATrainer(TrainerUtils):
                     }
                 )
 
-            if self.completed_steps % self.config.trainer.eval_interval == 0:
+            eval_due = self.completed_steps % self.config.trainer.eval_interval == 0
+            save_due = self.completed_steps % self.config.trainer.save_interval == 0
+            if eval_due and not self.training_state:
                 step_metrics = self.eval_action_model(step_metrics)
 
             health_interval = self.config.trainer.get('health_check_interval', 0)
@@ -405,19 +440,24 @@ class VLATrainer(TrainerUtils):
                 if dist.is_initialized():
                     dist.all_reduce(stop, op=dist.ReduceOp.MAX)
                 if self.accelerator.is_main_process:
-                    with open(Path(self.config.output_dir) / 'health.jsonl', 'a') as handle:
+                    with open(self.attempt_dir / 'health.jsonl', 'a') as handle:
                         handle.write(json.dumps({'step': self.completed_steps, **health}) + '\n')
                 if stop.item():
-                    self._save_checkpoint()
+                    self._save_checkpoint(diagnostic=True)
                     raise RuntimeError('Action decoder collapsed in two consecutive health checks; stopping')
 
             step_metrics['timing/optimizer_step'] = time.perf_counter() - optimizer_started - step_metrics.get("timing/validation", 0)
             step_metrics["timing/data"] = t_end_data - t_start_data
             step_metrics["timing/model"] = t_end_model - t_start_model
+            validate = self.training_state and eval_due and self.validation_dataloader is not None
+            if self.training_state and save_due:
+                self._save_checkpoint(step_metrics if validate else None)
+            if validate:
+                step_metrics = self._checkpoint_validation(step_metrics) if save_due else self.eval_action_model(step_metrics)
             self._log_metrics(step_metrics)
             optimizer_started = time.perf_counter()
 
-            if self.completed_steps % self.config.trainer.save_interval == 0 and self.completed_steps > 0:
+            if save_due and not self.training_state:
                 self._save_checkpoint()
 
             if self.completed_steps == freeze_step and gc.isenabled():
@@ -430,6 +470,14 @@ class VLATrainer(TrainerUtils):
                 break
 
         self._finalize_training()
+
+    def _checkpoint_validation(self, metrics):
+        if "val/samples" not in metrics:
+            if self.validation_dataloader is None:
+                raise ValueError("Missing validation loader for pending checkpoint")
+            metrics = self.eval_action_model(metrics)
+            self.training_state.complete_validation(metrics)
+        return metrics
 
     def eval_action_model(self, step_metrics: dict = None) -> dict:
         if step_metrics is None:
@@ -545,6 +593,9 @@ def main(cfg, *, dedicated_process=False) -> None:
     # Keep optimizer-step counters, callbacks and scheduler timing in agreement.
     resolve_batch_size(cfg, accelerator.num_processes)
     configure_gradient_accumulation(cfg, accelerator)
+
+    if uses_pim_checkpoints(cfg):
+        check_pim_run(cfg, accelerator)
 
     output_dir = setup_directories(cfg=cfg)
     if cfg.framework.get("knowledge_insulation", False):

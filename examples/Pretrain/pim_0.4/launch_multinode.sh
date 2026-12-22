@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
 # Run once per node: bash examples/Pretrain/<VERSION>/launch_multinode.sh [--key value ...]
+# Resume the current RUN_NAME on every node with --trainer.is_resume true.
 # New version: copy this folder, set VERSION below and edit the YAML next to this script.
 # Extra --key value arguments override the YAML for one run (e.g. --trainer.max_train_steps 20).
 
@@ -18,6 +19,19 @@ if (( $# )) && [[ $1 != --* ]]; then
     echo "Usage: bash $0 [--key value ...]" >&2
     exit 2
 fi
+# The launcher owns the output path. Never let a CLI override bypass its run lock.
+resume=false
+args=("$@")
+for i in "${!args[@]}"; do
+    case "${args[i]}" in
+        --trainer.is_resume) resume=${args[i+1]:-} ;;
+        --trainer.is_resume=*) resume=${args[i]#*=} ;;
+        --run_id|--run_id=*|--run_root_dir|--run_root_dir=*|--config_yaml|--config_yaml=*)
+            echo "Set RUN_NAME in this script to select a run directory" >&2; exit 2 ;;
+    esac
+done
+[[ $resume == true || $resume == false ]] || { echo "Expected --trainer.is_resume true or false" >&2; exit 2; }
+
 script=$(realpath "$0")
 shared_here=$(dirname "$script")
 folder=${shared_here##*/}
@@ -63,15 +77,23 @@ fi
 run_id=${RUN_NAME:-$VERSION}
 run_root=$shared_repo/playground/Checkpoints
 output=$run_root/$run_id
-if [[ -e $output/train_node$rank.log ]] || { (( rank == 0 )) && [[ -e $output ]]; }; then
+if [[ $resume == true ]]; then
+    [[ -f $output/checkpoints/latest.json ]] || { echo "No published training state in $output" >&2; exit 2; }
+    [[ -f $data/prepared.json ]] || { echo "Missing prepared data for resume: $data" >&2; exit 2; }
+elif [[ -e $output/train_node$rank.log ]] || { (( rank == 0 )) && [[ -e $output ]]; }; then
     echo "Run directory already used: $output (set RUN_NAME)" >&2
     exit 2
 fi
 
+# Keep each node lock open until its training subprocess exits, including during staging.
+mkdir -p "$run_root"
+exec 7>>"$run_root/.$run_id.node$rank.lock"
+flock -n 7 || { echo "Run $run_id is already active on node rank $rank" >&2; exit 2; }
+
 norm_stats=("$shared_repo/../envs/starvla/bin/python" -Bu "$shared_here/compute_norm_stats.py"
             --world-size "$((nodes * gpus))")
 # Never replace a published but incompatible cache as a side effect of a launch.
-if [[ ! -e $data/prepared.json ]]; then
+if [[ $resume == false && ! -e $data/prepared.json ]]; then
     echo "[data] Preparing missing normalization statistics on $nodes node(s)"
     "${norm_stats[@]}" --multinode -- "$@"
 fi
@@ -80,7 +102,57 @@ fi
 [[ -f $data/.prepare.lock ]] || { echo "Missing preparation lock. Run python3 $shared_here/compute_norm_stats.py" >&2; exit 1; }
 exec 8<"$data/.prepare.lock"
 flock -n -s 8 || { echo "Preparation in progress at $data" >&2; exit 1; }
+if [[ $resume == true ]]; then
+    cmp "$output/prepared.json" "$data/prepared.json" || { echo "Prepared data changed since the original run" >&2; exit 2; }
+fi
 "${norm_stats[@]}" --check -- "$@"
+
+# Agree on a fresh attempt and release MASTER_PORT before staging or torchrun.
+PIM_ATTEMPT_ID=$("${norm_stats[0]}" -B - "$shared_here" "$output" "$resume" "$gpus" "$@" <<'PY_ATTEMPT'
+import hashlib
+import sys
+import uuid
+sys.path.insert(0, sys.argv[1])
+from compute_norm_stats import job_topology
+
+rank, nodes, store = job_topology()
+attempt = uuid.uuid4().hex
+if store is not None:
+    from torch.distributed.elastic.utils.store import synchronize
+    attempt = store.compare_set("attempt", "", attempt).decode()
+    key = hashlib.sha256("\0".join(sys.argv[2:]).encode()).digest()
+    if len(set(synchronize(store, key, rank, nodes, "launch", timeout=600))) != 1:
+        raise SystemExit("Launch arguments differ across nodes")
+print(attempt)
+PY_ATTEMPT
+)
+[[ $PIM_ATTEMPT_ID =~ ^[0-9a-f]{32}$ ]] || { echo "Invalid launch attempt ID" >&2; exit 2; }
+export PIM_ATTEMPT_ID
+if [[ $resume == true ]]; then
+    output=$output/attempts/$PIM_ATTEMPT_ID
+fi
+
+trap '[[ -d $output ]] && touch "$output/.failed_node$rank"' ERR
+wait_for_marker() {
+    until [[ -f $output/$1 ]]; do
+        if compgen -G "$output/.failed_node*" >/dev/null; then
+            echo "Another node failed during setup: $(cd "$output" && ls .failed_node*)" >&2
+            exit 1
+        fi
+        (( SECONDS < $2 )) || { echo "Timed out waiting for $output/$1" >&2; exit 1; }
+        sleep 1
+    done
+}
+if (( rank == 0 )); then
+    mkdir -p "$(dirname "$output")"
+    mkdir "$output"
+    cp "$script" "$data/prepared.json" "$output/"
+    touch "$output/.data_ready"
+else
+    SECONDS=0
+    wait_for_marker .data_ready 600
+    cmp "$output/prepared.json" "$data/prepared.json"
+fi
 
 export PIM_RUNTIME_ROOT=$HOME/.cache/starvla_runtime
 bash "$shared_here/stage_runtime.sh"
@@ -101,40 +173,34 @@ export TORCHINDUCTOR_COMPILE_THREADS=${TORCHINDUCTOR_COMPILE_THREADS:-2}
 export TORCHINDUCTOR_CACHE_DIR=${TORCHINDUCTOR_CACHE_DIR:-$PIM_RUNTIME_ROOT/cache/inductor}
 export TRITON_CACHE_DIR=${TRITON_CACHE_DIR:-$PIM_RUNTIME_ROOT/cache/triton}
 export OPENBLAS_NUM_THREADS=${OPENBLAS_NUM_THREADS:-1} MKL_NUM_THREADS=${MKL_NUM_THREADS:-1} NUMEXPR_NUM_THREADS=${NUMEXPR_NUM_THREADS:-1}
-unset RANK WORLD_SIZE LOCAL_RANK
+unset RANK WORLD_SIZE LOCAL_RANK PET_RDZV_ENDPOINT
+# torchrun also reads PET_* defaults for single-node launches over SSH.
+export PET_NNODES=$nodes PET_NODE_RANK=$rank PET_MASTER_ADDR=$master PET_MASTER_PORT=$port
+export MASTER_ADDR=$master MASTER_PORT=$port
 
 echo "node $rank/$nodes, $gpus GPUs, master $master:$port, version $VERSION, run $output"
-# Nodes coordinate through marker files in the run directory. A failing node leaves .failed_node<rank>
-# so the others stop instead of waiting; the 12 h timeout only covers a node that was killed outright.
-trap '[[ -d $output ]] && touch "$output/.failed_node$rank"' ERR
-if (( rank == 0 )); then
-    mkdir -p "$run_root"
-    mkdir "$output"
-    cp "$script" "$data/prepared.json" "$output/"
-    touch "$output/.data_ready"
-else
-    SECONDS=0
-    until [[ -e $output/.data_ready ]]; do
-        if compgen -G "$output/.failed_node*" >/dev/null; then
-            echo "Another node failed during setup: $(cd "$output" && ls .failed_node*)" >&2
-            exit 1
-        fi
-        (( SECONDS < 43200 )) || { echo "Timed out waiting for $output/.data_ready" >&2; exit 1; }
-        sleep 5
-    done
-    cmp "$output/prepared.json" "$data/prepared.json"
-fi
 "$python" "$here/stage_lowdim.py" "$data" "$cache"
 exec 8<&-
+# All nodes must finish staging before any node enters torchrun.
+touch "$output/.staged_node$rank"
+SECONDS=0
+for ((peer=0; peer<nodes; peer++)); do
+    wait_for_marker ".staged_node$peer" 3600
+done
 
 log=$output/train_node$rank.log
 (set -C; : > "$log")
+# Keep tqdm on the console. Metrics can follow a progress bar on the same line.
+exec 3>&1
+
 # DeepSpeed settings come only from this version's JSON (no accelerate config file is read).
 "$python" -m accelerate.commands.launch \
     --use_deepspeed --deepspeed_config_file "$here/ds_zero2_fp32_bucket5e8.json" \
     --deepspeed_multinode_launcher standard --zero3_init_flag false --mixed_precision no --dynamo_backend no \
     --num_machines "$nodes" --num_processes "$((nodes * gpus))" --machine_rank "$rank" \
     --main_process_ip "$master" --main_process_port "$port" \
-    starVLA/training/train_starvla.py --config_yaml "$config" \
+    starVLA/training/train_starvla.py "$@" --config_yaml "$config" \
     --datasets.vla_data.data_root_dir "$cache" --run_root_dir "$run_root" --run_id "$run_id" \
-    "$@" 2>&1 | tee -a "$log"
+    --trainer.is_resume "$resume" 2>&1 \
+    | tee -a /dev/fd/3 \
+    | LC_ALL=C sed -uE 's@\r(Loading weights:)? *[0-9]+%\|[^|\r]*\| *[0-9]+/[0-9]+ \[[^]\r]*\]@@g' >> "$log"
