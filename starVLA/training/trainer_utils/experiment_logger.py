@@ -140,9 +140,9 @@ class ExperimentLogger:
             mode = os.environ.get("SWANLAB_MODE", "online").strip().lower()
             if not getattr(tracker, "enabled", False) or mode == "disabled":
                 return
-            identity_path = output / "swanlab_run.json" if training_state is not None else None
+            identity_path = output / "swanlab_run.json" if training_state is not None and mode == "online" else None
             saved = None
-            if checkpoint is not None:
+            if identity_path and checkpoint is not None:
                 saved = json.loads(identity_path.read_text(encoding="utf-8"))
                 if (saved["id"] != checkpoint.get("swanlab_id") or saved["workspace"] != tracker.workspace
                         or saved["project"] != tracker.project):
