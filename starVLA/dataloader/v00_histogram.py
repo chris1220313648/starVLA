@@ -80,31 +80,40 @@ def window_kernel():
         fn = ctypes.CDLL(str(so)).accumulate_windows
         f64 = np.ctypeslib.ndpointer(dtype=np.float64, flags='C_CONTIGUOUS')
         i32 = np.ctypeslib.ndpointer(dtype=np.int32, flags='C_CONTIGUOUS')
-        fn.argtypes = [ctypes.c_int] * 3 + [f64] * 4 + [i32, f64, f64]
+        fn.argtypes = [ctypes.c_int] * 4 + [ctypes.c_bool] + [f64] * 4 + [i32, f64, f64]
         fn.restype = ctypes.c_int
         return fn
 
 
-def _accumulate(state, action, spans, present, hist, moments, horizon):
-    from .v00_eef_lerobot import rot6d_to_matrix
-    n = len(spans)
-    if (n > 50_000_000 or state.shape != (n, 20) or action.shape != (n, 20)
-            or spans.shape != (n,) or present.shape != (20,)
-            or hist.shape != (20, _BINS) or moments.shape != (4, 20)
+def _accumulate(state, action, spans, present, hist, moments, horizon, *, delta=True):
+    n, dim = len(spans), present.size
+    if (n > 50_000_000 or dim not in (14, 20) or state.shape != (n, dim) or action.shape != (n, dim)
+            or spans.shape != (n,) or present.shape != (dim,)
+            or hist.shape != (dim, _BINS) or moments.shape != (4, dim)
             or not hist.flags.writeable or not moments.flags.writeable):
         raise ValueError('Unexpected PIM statistics block dimensions')
-    for off in (0, 10):
+    # Convert each absolute rotation just once per block, even for overlapping windows.
+    if dim == 14:
+        from scipy.spatial.transform import Rotation
+        def prepare(rv):
+            return Rotation.from_rotvec(rv).as_quat()
+    else:
+        from .v00_eef_lerobot import rot6d_to_matrix as prepare
+    width = dim // 2
+    for off in (0, width):
         if not present[off]:
             continue
-        sr = rot6d_to_matrix(state[:, off + 3:off + 9])
-        ar = rot6d_to_matrix(action[:, off + 3:off + 9])
-        if window_kernel()(n, off, horizon, state, action, sr, ar, spans, hist, moments):
+        sr, ar = state, action  # Rotation buffers are unused for absolute targets.
+        if delta:
+            sr = prepare(state[:, off + 3:off + width - 1])
+            ar = prepare(action[:, off + 3:off + width - 1])
+        if window_kernel()(n, off, horizon, dim, delta, state, action, sr, ar, spans, hist, moments):
             raise ValueError('Invalid PIM window length or non-finite target')
 
 
 def training_anchor_stats(meta, lowdim_dir, settings, first=0, stop=None):
     """Compute each pose once. Each active dimension shares one anchor's mass over all H targets."""
-    from .v00_eef_lerobot import Subset, lowdim_paths
+    from .v00_eef_lerobot import ROTVEC_DIM, Subset, eef_dim, lowdim_paths
     npy_path, npz_path = lowdim_paths(meta, lowdim_dir)
     with np.load(npz_path) as z:
         lengths = z['length'][:settings['max_episodes_per_subset'] or None]
@@ -127,9 +136,11 @@ def training_anchor_stats(meta, lowdim_dir, settings, first=0, stop=None):
     weight = float(meta['stats_weight'])
     subset = Subset.__new__(Subset)
     subset.meta = meta
+    dim = eef_dim(settings)
+    subset.rotvec = dim == ROTVEC_DIM
     raw = np.load(npy_path, mmap_mode='r')
-    hist = np.zeros((20, _BINS), np.float64)
-    moments = np.zeros((4, 20), np.float64)
+    hist = np.zeros((dim, _BINS), np.float64)
+    moments = np.zeros((4, dim), np.float64)
     moments[0], moments[1] = np.inf, -np.inf
     states = None
     i = first
@@ -150,7 +161,8 @@ def training_anchor_stats(meta, lowdim_dir, settings, first=0, stop=None):
         states.update(state[active])
         remaining = np.repeat(ends[i:j], lengths[i:j]) - np.arange(base, last) - tail
         spans = np.where(active, np.minimum(remaining, horizon), 0).astype(np.int32)
-        _accumulate(state, action, spans, present, hist, moments, horizon)
+        _accumulate(state, action, spans, present, hist, moments, horizon,
+                    delta=settings['action_representation'] == 'state_rel_so3')
         i = j
     n = int(keep.sum())
     if states.count != n or not np.allclose(hist.sum(axis=1), n * present, rtol=1e-8):
@@ -204,15 +216,20 @@ def _plot_bins(row, lo, hi, q01, q99):
 
 
 def plot_distributions(histograms, stats, representation, output_dir):
-    """Render the same per-arm, frame-weighted distributions used for EEF20 quantiles."""
+    """Render the same per-arm, frame-weighted distributions used for EEF quantiles."""
     from matplotlib.figure import Figure
 
-    fields = ('X', 'Y', 'Z', 'R11', 'R21', 'R31', 'R12', 'R22', 'R32', 'Gripper')
+    if len(histograms['state']) == 14:
+        fields = ('X', 'Y', 'Z', 'Rx (rad)', 'Ry (rad)', 'Rz (rad)', 'Gripper')
+        grid, size = (2, 7), (27, 8)
+    else:
+        fields = ('X', 'Y', 'Z', 'R11', 'R21', 'R31', 'R12', 'R22', 'R32', 'Gripper')
+        grid, size = (4, 5), (19, 13)
     output_dir.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output_dir) as tmp:
         for key in ('state', 'action'):
-            fig = Figure(figsize=(19, 13), facecolor='white')
-            axes = fig.subplots(4, 5).ravel()
+            fig = Figure(figsize=size, facecolor='white')
+            axes = fig.subplots(*grid).ravel()
             fig.subplots_adjust(left=.05, right=.985, bottom=.068, top=.87, wspace=.28, hspace=.91)
             fig.text(.05, .949, f'{key.capitalize()} distribution', fontsize=23, weight='bold', color='#172b44')
             mode = representation if key == 'action' else 'absolute'
@@ -222,13 +239,13 @@ def plot_distributions(histograms, stats, representation, output_dir):
             for d, (ax, row) in enumerate(zip(axes, histograms[key], strict=True)):
                 lo, hi, mean, q01, q99 = (stats[key][name][d] for name in ('min', 'max', 'mean', 'q01', 'q99'))
                 mass, edges, outside = _plot_bins(row, lo, hi, q01, q99)
-                arm, color = ('Left', '#2475af') if d < 10 else ('Right', '#008572')
+                arm, color = ('Left', '#2475af') if d < len(fields) else ('Right', '#008572')
                 ax.stairs(mass, edges, fill=True, color=color, alpha=.83)
                 ax.set_xlim(edges[0], edges[-1])
                 ax.axvline(mean, color='#bd3d38', lw=1.5, label='Mean')
                 ax.axvline(q01, color='#d68b00', lw=1.5, ls='--', label='Q01')
                 ax.axvline(q99, color='#7639ad', lw=1.5, ls='--', label='Q99')
-                ax.set_title(f'{d:02}   {arm}  /  {fields[d % 10]}', loc='left', fontsize=12, weight='bold', color=color)
+                ax.set_title(f'{d:02}   {arm}  /  {fields[d % len(fields)]}', loc='left', fontsize=12, weight='bold', color=color)
                 arrow = '← ' if mean < edges[0] else '→ ' if mean > edges[-1] else ''
                 ax.set_title(f'{arrow}mean {mean:.3g}', loc='right', fontsize=9, color='#bd3d38')
                 detail = f'min {lo:.3g}    max {hi:.3g}'

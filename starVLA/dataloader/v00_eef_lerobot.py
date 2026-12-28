@@ -1,22 +1,22 @@
-"""Online EEF20 reader for unified LeRobot v3 ``*_v0_0`` fields, mixed across many datasets.
+"""Online EEF reader for unified LeRobot v3 ``*_v0_0`` fields, mixed across many datasets.
 
-Every sample packs both arms into 20 dims:
+With rotation_representation=rotvector use [xyz, principal rotation vector in radians, gripper] per arm,
+14 channels total, and compose deltas on SO(3) before encoding. The default retains 20 dims:
     [left xyz(3), left rot6d(6), left gripper(1), right xyz(3), right rot6d(6), right gripper(1)]
 Poses are stored as xyz + quaternion (wxyz, or xyzw for agibot-beta) or xyz + extrinsic xyz
-euler (RH20T) and are converted to rot6d (first two rotation-matrix columns, same convention as
-``examples/simBenchmarks/Robotwin/robotwin_eef.eef20``) when a sample is read. Arms a dataset
-does not have are zero-filled and masked out of the action loss (``action_mask`` is (H, 20)).
+euler (RH20T) and converted when a sample is read. Rot6d uses the first two matrix columns
+as in ``examples/simBenchmarks/Robotwin/robotwin_eef.eef20``. Arms a dataset
+does not have are zero-filled and masked out of the action loss (``action_mask`` is (H, D)).
 
-``action_representation`` selects the action targets:
-  abs            absolute poses, as stored.
-  state_rel_so3  every chunk step relative to the current state (the chunk's reference frame
-                 t, not the previous step): xyz_k - xyz_t, and R_k @ R_t^T (base-frame SO(3)
-                 composition, as Spatial-Forcing SLA's DeltaActions with use_so3_rpy) stored
-                 as rot6d. Grippers stay absolute.
+``delta_action`` selects the action targets:
+  false (abs)           absolute poses.
+  true (state_rel_so3)  every step relative to state t at the chunk start:
+                        xyz_k - xyz_t and R_k @ R_t^T, as in Spatial-Forcing SLA's
+                        DeltaActions with use_so3_rpy. Grippers stay absolute.
 
 Normalization (``dataset_statistics.json`` stores per-dim ``norm_low/norm_high/norm_clip``):
 ``quantile`` maps q01/q99 to -1/+1 and clips at ±2 for all state and action dimensions. The default ``legacy``
-uses these bounds only for relative xyz and rot6d, with min-max for other xyz/gripper and raw rot6d.
+uses these bounds only for relative xyz and rotation. Absolute rot6d stays raw. All other fields use min-max.
 
 A data version (``data_root_dir``, one directory per version) can be prepared offline or at launch.
 The three preparation commands are:
@@ -62,6 +62,7 @@ logger = logging.getLogger(__name__)
 
 ARMS = ('left', 'right')
 DIM = 20
+ROTVEC_DIM = 14  # Two arms, each with xyz, rotation vector and gripper.
 ROTATION_DIMS = [*range(3, 9), *range(13, 19)]
 EPS = 1e-6
 INDEX_VERSION = 'v00_eef20_rot6d_v3'
@@ -96,8 +97,7 @@ def pose_layout(feature):
     raise ValueError(f'Unsupported pose layout: shape={shape} names={names}')
 
 
-def pose_to_xyz_rot6d(pose, layout):
-    """(N, 7|6) pose -> (N, 9) xyz + rot6d."""
+def _pose_rotation(pose, layout):
     pose = np.asarray(pose, dtype=np.float64)
     if not np.isfinite(pose).all():
         raise ValueError('Non-finite pose')
@@ -109,7 +109,17 @@ def pose_to_xyz_rot6d(pose, layout):
         rotation = Rotation.from_euler('xyz', pose[:, 3:6])  # lowercase = extrinsic
     else:
         raise ValueError(f'Cannot convert pose layout {layout}')
-    return np.concatenate((pose[:, :3], matrix_to_rot6d(rotation.as_matrix())), axis=1)
+    return pose[:, :3], rotation
+
+
+def pose_to_xyz_rot6d(pose, layout):
+    xyz, rotation = _pose_rotation(pose, layout)
+    return np.concatenate((xyz, matrix_to_rot6d(rotation.as_matrix())), axis=1)
+
+
+def pose_to_xyz_rotvec(pose, layout):
+    xyz, rotation = _pose_rotation(pose, layout)
+    return np.concatenate((xyz, rotation.as_rotvec()), axis=1)
 
 
 def matrix_to_rot6d(matrix):
@@ -126,8 +136,37 @@ def rot6d_to_matrix(rot6d):
     return np.stack((a, b, np.cross(a, b)), axis=-1)
 
 
+def _compose_rotvec(action, state, arms, *, inverse):
+    """Broadcast one current state across the horizon, never across arms."""
+    out = np.array(action, dtype=np.float64, copy=True)
+    state = np.asarray(state, dtype=np.float64)
+    if state.shape[-1] != ROTVEC_DIM or out.shape[-1] != ROTVEC_DIM:
+        raise ValueError('Expected paired 14-D poses')
+    for arm in arms:
+        o = ARMS.index(arm) * 7
+        xyz = slice(o, o + 3)
+        rv = slice(o + 3, o + 6)
+        out[..., xyz] += state[..., xyz] if inverse else -state[..., xyz]
+        target = out[..., rv]
+        if target.size:
+            ref = state[..., rv]
+            if ref.size != 3:
+                ref = np.broadcast_to(ref, target.shape)
+            base = Rotation.from_rotvec(ref.reshape(-1, 3).copy())
+            delta = Rotation.from_rotvec(target.reshape(-1, 3)) * (base if inverse else base.inv())
+            out[..., rv] = delta.as_rotvec().reshape(target.shape)
+    return out
+
+
+def state_rel_rotvec_to_abs(action, state, arms=ARMS):
+    """Reconstruct unnormalized absolute targets via Exp(delta) @ R_state."""
+    return _compose_rotvec(action, state, arms, inverse=True)
+
+
 def abs_to_state_rel_so3(action, state, arms):
-    """Absolute 20-D actions (..., 20) -> relative to the absolute reference state (broadcastable)."""
+    """Relative xyz and R_target @ R_state.T for each arm. Grippers stay absolute."""
+    if action.shape[-1] == ROTVEC_DIM:
+        return _compose_rotvec(action, state, arms, inverse=False)
     out = np.array(action, dtype=np.float64, copy=True)
     for arm in arms:
         o = 0 if arm == 'left' else 10
@@ -186,24 +225,29 @@ def norm_bounds(stat, quantile_dims):
     Other dimensions keep the legacy min-max or raw rot6d bounds and clip at ±1.
     """
     low, high = np.array(stat['min'], np.float64), np.array(stat['max'], np.float64)
-    clip = np.ones(DIM)
-    low[ROTATION_DIMS], high[ROTATION_DIMS] = -1.0, 1.0
+    dim = len(low)
+    clip = np.ones(dim)
+    if dim not in (DIM, ROTVEC_DIM):
+        raise ValueError(f'Unsupported EEF dimension {dim}')
+    raw_dims = ROTATION_DIMS if dim == DIM else []
+    low[raw_dims], high[raw_dims] = -1.0, 1.0
     if len(quantile_dims):
         low[quantile_dims] = np.asarray(stat['q01'])[quantile_dims]
         high[quantile_dims] = np.asarray(stat['q99'])[quantile_dims]
         clip[quantile_dims] = QUANTILE_CLIP
     return dict(norm_low=low.tolist(), norm_high=high.tolist(), norm_clip=clip.tolist(),
-                norm_mode=['quantile' if d in quantile_dims else ('rot6d_raw' if d in ROTATION_DIMS else 'minmax')
-                           for d in range(DIM)])
+                norm_mode=['quantile' if d in quantile_dims else ('rot6d_raw' if d in raw_dims else 'minmax')
+                           for d in range(dim)])
 
 
 def apply_normalization(stats, representation, normalization):
     """Derive effective bounds from raw statistics for both preparation and training."""
     for key in ('state', 'action'):
+        dim = len(stats[key]['min'])
         if normalization == 'quantile':
-            dims = list(range(DIM))
+            dims = list(range(dim))
         elif key == 'action' and representation == 'state_rel_so3':
-            dims = XYZ_DIMS + ROTATION_DIMS
+            dims = XYZ_DIMS + ROTATION_DIMS if dim == DIM else [*range(6), *range(7, 13)]
         else:
             dims = []
         stats[key].update(norm_bounds(stats[key], dims))
@@ -713,7 +757,8 @@ def load_lowdim(meta, lowdim_dir):
 class Subset:
     """One LeRobot v3 root, read from its extracted compact copy (see ``lowdim_arrays``); only
     videos come from the original files."""
-    def __init__(self, meta, lowdim_dir, max_episodes=None):
+    def __init__(self, meta, lowdim_dir, max_episodes=None, *, rotvec=False):
+        self.rotvec = rotvec
         self.meta = meta
         self.root = Path(meta['root'])
         self.episodes, self.lowdim, self.lowdim_columns = load_lowdim(meta, lowdim_dir)
@@ -726,7 +771,7 @@ class Subset:
         return int(self.ends[-1]) if len(self.ends) else 0
 
     def window_vectors(self, e, ep, start, stop):
-        """Absolute 20-D state and action of episode ``e`` for frames [start, stop) plus per-frame
+        """Absolute state and action of episode ``e`` for frames [start, stop) plus per-frame
         validity, reading only the episode rows [start, stop] of the memory-mapped copy."""
         n = int(ep['length'])
         lo, hi = start, min(stop + 1, n)
@@ -741,23 +786,26 @@ class Subset:
     def _vectors(self, n, get, start, stop):
         """``get(column, episode_rows) -> (len(rows), width)`` raw column values."""
         idx = np.arange(start, stop)
-        state = np.zeros((len(idx), DIM), np.float64)
-        action = np.zeros((len(idx), DIM), np.float64)
-        present = np.zeros(DIM, bool)
+        width = 7 if self.rotvec else 10
+        convert = pose_to_xyz_rotvec if self.rotvec else pose_to_xyz_rot6d
+        state = np.zeros((len(idx), 2 * width), np.float64)
+        action = np.zeros_like(state)
+        present = np.zeros(2 * width, bool)
         use_next_state = self.meta['action_source'] == 'next_state'
         pose_source = 'state' if use_next_state else 'action'
         target = idx + 1 if use_next_state else idx
         valid = target < n
         clipped, target = np.minimum(idx, n - 1), np.minimum(target, n - 1)
         for arm in self.meta['arms']:
-            o = 0 if arm == 'left' else 10
-            present[o:o + 10] = True
+            o = ARMS.index(arm) * width
+            gripper = o + width - 1
+            present[o:o + width] = True
             pose = lambda kind, at: get(field(kind, arm, 'pose'), at)
             grip = lambda kind, at: get(field(kind, arm, 'gripper'), at).reshape(-1)
-            state[:, o:o + 9] = pose_to_xyz_rot6d(pose('state', clipped), self.meta['state_layout'])
-            state[:, o + 9] = grip('state', clipped)
-            action[:, o:o + 9] = pose_to_xyz_rot6d(pose(pose_source, target), self.meta['state_layout'])
-            action[:, o + 9] = grip('action', clipped)
+            state[:, o:gripper] = convert(pose('state', clipped), self.meta['state_layout'])
+            state[:, gripper] = grip('state', clipped)
+            action[:, o:gripper] = convert(pose(pose_source, target), self.meta['state_layout'])
+            action[:, gripper] = grip('action', clipped)
         if not (np.isfinite(state).all() and np.isfinite(action).all()):
             raise ValueError('Non-finite EEF values')
         return state, action, valid, present
@@ -838,15 +886,26 @@ def plain_config(data_cfg):
     return OmegaConf.create(OmegaConf.to_container(raw, resolve=True) if OmegaConf.is_config(raw) else raw)
 
 
+def action_representation(cfg):
+    """Keep the original action names in prepared indices and fingerprints."""
+    if 'delta_action' not in cfg:
+        return cfg.get('action_representation') or 'abs'
+    delta = cfg['delta_action']
+    if not isinstance(delta, bool):
+        raise ValueError('delta_action must be true or false')
+    mode = 'state_rel_so3' if delta else 'abs'
+    if cfg.get('action_representation', mode) != mode:
+        raise ValueError('Conflicting delta_action and action_representation')
+    return mode
+
+
 def _weighting_settings(cfg):
     """Opt in explicitly. Never reuse statistics for another sampling distribution."""
     if (cfg.get('stats_weighting') != 'training_anchors'
             or cfg.get('sampling') != 'weighted_without_replacement'
             or cfg.get('stats_quantile_method') != 'histogram'
-            or cfg.get('action_representation') != 'state_rel_so3'
             or not 1 <= int(cfg.get('action_horizon') or 0) <= 4096):
-        raise ValueError('training_anchors requires weighted_without_replacement, histogram, '
-                         'state_rel_so3 and a valid horizon')
+        raise ValueError('training_anchors requires weighted_without_replacement, histogram and a valid horizon')
     weights = [float(s.get('weight', 1)) for s in cfg.sources]
     if not weights or not all(0 < w < float('inf') for w in weights):
         raise ValueError('training_anchors requires positive finite source weights')
@@ -865,9 +924,9 @@ def source_settings(data_cfg):
     if data_cfg.get('normalization', 'legacy') not in ('legacy', 'quantile'):
         raise ValueError("datasets.vla_data.normalization must be 'legacy' or 'quantile'")
     keys = ('sources', 'max_subsets_per_source', 'max_episodes_per_subset', 'stats_episodes_per_subset',
-            'action_horizon', 'action_representation', 'seed')
+            'action_horizon', 'seed')
     settings = OmegaConf.to_container(OmegaConf.create({k: data_cfg.get(k) for k in keys}), resolve=True)
-    settings['action_representation'] = settings['action_representation'] or 'abs'
+    settings['action_representation'] = action_representation(data_cfg)
     if settings['action_representation'] not in ACTION_REPRESENTATIONS:
         raise ValueError(f'action_representation must be one of {ACTION_REPRESENTATIONS}')
     method = data_cfg.get('stats_quantile_method')
@@ -885,7 +944,20 @@ def source_settings(data_cfg):
         if 'stats_weighting' not in settings or not 0 < fraction < 1:
             raise ValueError('Held-out validation requires training_anchors and a fraction in (0, 1)')
         settings['validation_fraction'] = float(fraction)
+    rotation = data_cfg.get('rotation_representation', 'rot6d')
+    if rotation == 'rotvector':
+        settings['rotation_representation'] = rotation
+    elif rotation != 'rot6d':
+        raise ValueError(f'Unsupported rotation representation {rotation}')
     return settings
+
+
+def eef_dim(settings):
+    return ROTVEC_DIM if settings.get('rotation_representation') == 'rotvector' else DIM
+
+
+def index_version(settings):
+    return 'v00_eef14_rotvec_v1' if eef_dim(settings) == ROTVEC_DIM else INDEX_VERSION
 
 
 def fingerprint(settings):
@@ -894,7 +966,7 @@ def fingerprint(settings):
     if 'stats_weighting' not in stable:
         for source in stable['sources']:
             source.pop('weight', None)
-    return hashlib.sha256((INDEX_VERSION + json.dumps(stable, sort_keys=True)).encode()).hexdigest()
+    return hashlib.sha256((index_version(settings) + json.dumps(stable, sort_keys=True)).encode()).hexdigest()
 
 
 def _action_targets(state, action, valid, arms, representation, horizon):
@@ -907,9 +979,9 @@ def _action_targets(state, action, valid, arms, representation, horizon):
                            for k in range(min(horizon, n))])
 
 
-def _subset_stats(meta, lowdim_dir, max_episodes, count, seed, representation, horizon):
+def _subset_stats(meta, lowdim_dir, max_episodes, count, seed, representation, horizon, *, rotvec=False):
     """Frames, episodes and sampled statistics of one sub-dataset, read from its compact copy."""
-    subset = Subset(meta, lowdim_dir, max_episodes)
+    subset = Subset(meta, lowdim_dir, max_episodes, rotvec=rotvec)
     rng = np.random.default_rng([seed, int(hashlib.md5(meta['root'].encode()).hexdigest()[:8], 16)])
     chosen = rng.choice(len(subset.episodes), size=min(count, len(subset.episodes)), replace=False)
     moments, values = [], {'state': [], 'action': []}
@@ -931,9 +1003,15 @@ def _subset_stats(meta, lowdim_dir, max_episodes, count, seed, representation, h
 
 
 def _target_blocks(state, action, valid, arms, representation, horizon):
-    """The same valid pairs as _action_targets, recomputing no rotations across steps."""
+    """The same valid pairs as _action_targets, streamed in bounded blocks."""
     if representation == 'abs':
         yield action[valid]
+        return
+    if action.shape[-1] == ROTVEC_DIM:
+        for k in range(min(horizon, len(state))):
+            j = np.flatnonzero(valid[k:]) + k
+            if len(j):
+                yield abs_to_state_rel_so3(action[j], state[j - k], arms)
         return
     # Group by target j, paired with each reference t <= j < t + horizon.
     # This bounds temporary arrays even for very long demonstration episodes.
@@ -965,7 +1043,7 @@ def _full_subset_stats(meta, lowdim_dir, settings, first=0, stop=None):
         from starVLA.dataloader.v00_histogram import training_anchor_stats
         return training_anchor_stats(meta, lowdim_dir, settings, first, stop)
     from starVLA.dataloader.v00_histogram import StreamingStats
-    subset = Subset(meta, lowdim_dir, settings['max_episodes_per_subset'])
+    subset = Subset(meta, lowdim_dir, settings['max_episodes_per_subset'], rotvec=eef_dim(settings) == ROTVEC_DIM)
     horizon = int(settings['action_horizon'] or 32)
     if horizon < 1 or not subset.frames:
         raise ValueError(f'Invalid horizon or empty subset: {meta["root"]}')
@@ -1082,7 +1160,8 @@ def _build_subset(job):
         del data, arrays
         frames, episodes, moments, samples = _subset_stats(
             meta, cache / LOWDIM_DIR, settings['max_episodes_per_subset'], int(settings['stats_episodes_per_subset'] or 4),
-            int(settings['seed'] or 42), settings['action_representation'], int(settings['action_horizon'] or 32))
+            int(settings['seed'] or 42), settings['action_representation'], int(settings['action_horizon'] or 32),
+            rotvec=eef_dim(settings) == ROTVEC_DIM)
     except Exception as exc:
         # An incomplete calculation must not silently remove a large dataset.
         if settings.get('stats_quantile_method') == 'histogram' and not isinstance(exc, VideoAlignmentError):
@@ -1182,7 +1261,7 @@ def build(data_root_dir, work_dir, shard=0, num_shards=1, workers=None, threads=
     if full:
         # Finish extraction before forking the statistics workers so that the
         # large Arrow buffers are released and do not compete with histograms.
-        histograms = empty_histograms(DIM)
+        histograms = empty_histograms(eef_dim(plan['settings']))
         frames = sum(r.get('frames', 0) for r in results.values())
         target = max(100_000, min(2_000_000, frames // (4 * workers)))
         pieces = _stats_pieces(results, target)
@@ -1223,11 +1302,12 @@ def finalize(data_root_dir, work_dir, num_shards=1):
     ``lowdim/COMPLETE``, and delete files of sub-datasets that are no longer in the version."""
     plan = json.loads((work_dir / 'plan.json').read_text())
     settings, cache = plan['settings'], Path(data_root_dir)
+    dim = eef_dim(settings)
     results = {}
     full = settings.get('stats_quantile_method') == 'histogram'
     if full:
         from starVLA.dataloader.v00_histogram import empty_histograms, quantiles
-        histograms = empty_histograms(DIM)
+        histograms = empty_histograms(dim)
     for shard in range(num_shards):
         # Written by this job's own nodes into its own run directory.
         with (work_dir / f'node{shard}.pkl').open('rb') as stream:
@@ -1254,8 +1334,8 @@ def finalize(data_root_dir, work_dir, num_shards=1):
         for key, sample in result.get('samples', {}).items():
             pooled[key].append(sample)
         for key, present, lo, hi, total, squares, n in result['moments']:
-            a = acc.setdefault(key, dict(min=np.full(DIM, np.inf), max=np.full(DIM, -np.inf),
-                                         sum=np.zeros(DIM), sq=np.zeros(DIM), n=np.zeros(DIM)))
+            a = acc.setdefault(key, dict(min=np.full(dim, np.inf), max=np.full(dim, -np.inf),
+                                         sum=np.zeros(dim), sq=np.zeros(dim), n=np.zeros(dim)))
             a['min'][present] = np.minimum(a['min'], lo)[present]
             a['max'][present] = np.maximum(a['max'], hi)[present]
             weight = meta.get('stats_weight', 1.0)
@@ -1279,21 +1359,21 @@ def finalize(data_root_dir, work_dir, num_shards=1):
             raise ValueError(f'No {key} statistics for some dimensions; no source covers both arms?')
         mean = a['sum'] / a['n']
         stat = dict(min=a['min'], max=a['max'], mean=mean, std=np.sqrt(np.maximum(a['sq'] / a['n'] - mean**2, 0)),
-                    q01=np.zeros(DIM), q99=np.zeros(DIM))
+                    q01=np.zeros(dim), q99=np.zeros(dim))
         if full:
             if 'stats_weighting' in settings and not np.allclose(
                     histograms[key].sum(axis=1), a['n'], rtol=1e-8, atol=1e-8):
                 raise ValueError(f'Inconsistent histogram and moment weights for {key}')
             stat['q01'], stat['q99'] = quantiles(histograms[key], a['min'], a['max'])
         else:
-            for d in range(DIM):  # only sub-datasets that have this arm
+            for d in range(dim):  # only sub-datasets that have this arm
                 rows = [(v[:, d], np.full(len(v), w)) for v, w, present in pooled[key] if present[d]]
                 column, weight = np.concatenate([r[0] for r in rows])[:, None], np.concatenate([r[1] for r in rows])
                 stat['q01'][d], stat['q99'][d] = weighted_quantiles(column, weight, [0.01, 0.99])[:, 0]
         stats[key] = {name: value.tolist() for name, value in stat.items()}
     apply_normalization(stats, settings['action_representation'], plan.get('normalization', 'legacy'))
     total = sum(s['frames'] for s in sources)
-    index = dict(version=INDEX_VERSION, fingerprint=plan['fingerprint'], settings=settings, stats_key=plan['stats_key'],
+    index = dict(version=index_version(settings), fingerprint=plan['fingerprint'], settings=settings, stats_key=plan['stats_key'],
                  action_representation=settings['action_representation'], total_frames=total, sources=sources,
                  skipped=skipped)
     if 'stats_weighting' in settings:
@@ -1326,11 +1406,17 @@ class V00EEFMixture(Dataset):
     def __init__(self, data_cfg, training=True):
         sampling = data_cfg.get('sampling', 'weighted')
         normalization = data_cfg.get('normalization', 'legacy')
+        self.rotvec = eef_dim(data_cfg) == ROTVEC_DIM
+        stats_key = data_cfg.get('stats_key')
+        representation = action_representation(data_cfg)
         data_cfg = plain_config(data_cfg)
         root = Path(data_cfg.data_root_dir)
         self.index = json.loads((root / 'index.json').read_text())
         if self.index['fingerprint'] != fingerprint(source_settings(data_cfg)):
             raise ValueError(f'{root} was prepared for other sources/settings; rebuild the normalization cache')
+        if ((stats_key is not None and self.index['stats_key'] != stats_key)
+                or self.index['action_representation'] != representation):
+            raise ValueError(f'{root} does not match the requested statistics and action representation')
         self.stats_all = json.loads((root / 'dataset_statistics.json').read_text())
         self.stats = self.stats_all[self.index['stats_key']]
         # A previous run may have prepared the same cache with different normalization bounds.
@@ -1393,7 +1479,8 @@ class V00EEFMixture(Dataset):
     def subset(self, si, ji):
         key = (si, ji)
         if key not in self.loaded:
-            self.loaded[key] = Subset(self.sources[si]['subsets'][ji], self.lowdim_dir, self.max_episodes)
+            self.loaded[key] = Subset(self.sources[si]['subsets'][ji], self.lowdim_dir, self.max_episodes,
+                                      rotvec=self.rotvec)
             if len(self.loaded) > 256:
                 self.loaded.popitem(last=False)
         self.loaded.move_to_end(key)
