@@ -1,4 +1,5 @@
-"""RoboScope policy for the RoboTwin PIM 0.0 multi-view / state_rel_so3 recipe."""
+"""RoboScope policy for multi-view PIM with chunk-relative EEF20 actions."""
+import json
 import os
 from pathlib import Path
 import sys
@@ -7,8 +8,9 @@ import numpy as np
 from PIL import Image
 
 ROOT = Path(os.environ['STARVLA_ROOT'])
-sys.path.insert(0, str(ROOT.parent / 'RoboScope-Kit/examples/groundingpi'))
-from policy import GroundingPIPolicy
+KIT = Path(os.environ.get('ROBOSCOPE_KIT_ROOT', ROOT.parent / 'RoboScope-Kit'))
+sys.path.insert(0, str(KIT / 'examples/groundingpi'))
+from policy import GroundingPIPolicy, convert_actions
 from roboscope_kit import ActionChunk
 from roboscope_kit.server import run
 from examples.simBenchmarks.Robotwin.robotwin_eef import OdeExecutionHistory, eef20, pim_ode_start
@@ -28,6 +30,31 @@ class PimRobotwinPolicy(GroundingPIPolicy):
                 or data.get('action_representation') != 'state_rel_so3' or not self.wrapper.get_norm_processor().chunk_relative):
             raise ValueError('Expected the 32-step, wxyz, multi-view RoboTwin PIM checkpoint')
         return capabilities
+
+    def _predict(self, example):
+        """Check the wrapper against direct inference using the same noise and raw chunk anchor."""
+        import torch
+
+        marker = os.environ.get('GROUNDINGPI_VERIFY_PATH') if not self.verified else None
+        with torch.inference_mode():
+            if marker:
+                processor = self.wrapper.get_norm_processor()
+                anchor = example['state']
+                with torch.random.fork_rng(devices=[torch.cuda.current_device()]):
+                    inputs = dict(example, state=processor.apply_state(anchor))
+                    predicted = self.wrapper._framework.predict_action(examples=[inputs], do_sample=False)
+                    reference = processor.unapply_actions(predicted['normalized_actions'][0], anchor=anchor)
+            actions = self.wrapper.predict_action(examples=[example], do_sample=False)['actions'][0]
+            if marker:
+                np.testing.assert_allclose(actions, reference, rtol=1e-5, atol=1e-5)
+                Path(marker.format(pid=os.getpid())).write_text(json.dumps({
+                    'native_inference_parity': True,
+                    'max_absolute_error': float(np.max(np.abs(actions - reference))),
+                    'action_shape': list(actions.shape), 'state_shape': list(anchor.shape),
+                    'returned_action_chunk_size': self.chunk_size,
+                }))
+                self.verified = True
+        return convert_actions(actions, self.benchmark, self.config)
 
     def act(self, observation):
         features = observation.features

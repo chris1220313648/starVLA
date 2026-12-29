@@ -83,7 +83,7 @@ def select_validation_samples(mixture, count):
         if mixture.source_weights[si] == 0:
             continue
         for ji, meta in enumerate(source['subsets']):
-            check_video = Path(meta['root']) in affected_roots
+            check_video = Path(meta.get('video_root', meta['root'])) in affected_roots
             offsets = meta.get('validation_frame_offsets')
             segments = zip(meta['validation_episodes'], meta['validation_episode_lengths'], strict=True)
             for row, (episode, length) in enumerate(segments):
@@ -113,10 +113,58 @@ def select_validation_samples(mixture, count):
     return samples
 
 
-def _save_samples(mixture, count, output_dir):
+def select_geometry_samples(mixture, count, main_samples):
+    """Supplement sparse geometry from held-out segments only, without changing main quotas."""
+    from starVLA.dataloader.pim_cot import COMBINED_PROFILES
+
+    if type(count) is not int or count <= 0 or mixture.cot_profile not in (*COMBINED_PROFILES, 'bbox_point'):
+        raise ValueError('Geometry validation requires a positive per-type count and combined or bbox_point CoT')
+    excluded = set(map(tuple, main_samples))
+    candidates = {'exact': set(), 'future': set()}
+    verified_files = {}
+    for si, source in enumerate(mixture.sources):
+        if mixture.source_weights[si] == 0:
+            continue
+        for ji, meta in enumerate(source['subsets']):
+            if not meta['validation_episodes']:
+                continue
+            reader = mixture.cot_reader(si, ji)
+            if reader.root is None or not (reader.root / 'bbox_point').is_dir():
+                continue
+            subset = mixture.subset(si, ji)
+            offsets = meta.get('validation_frame_offsets')
+            segments = zip(meta['validation_episodes'], meta['validation_episode_lengths'], strict=True)
+            for row, (episode, length) in enumerate(segments):
+                if not length:
+                    continue
+                offset = offsets[row] if offsets else 0
+                ep = subset.episodes.iloc[subset.validation_row(episode, offset)]
+                ranges = list(_valid_ranges(mixture, si, ji, episode, length, verified_files, offset))
+                for frame, mode in reader.geometry_frames(meta, ep):
+                    ref = (si, ji, episode, frame)
+                    if ref not in excluded and any(a <= frame - offset < b for a, b in ranges):
+                        candidates[mode].add(ref)
+    rng = random.Random(mixture.seed)
+    samples = []
+    for mode, refs in candidates.items():
+        available = sorted(refs - excluded)
+        chosen = rng.sample(available, min(count, len(available)))
+        samples.extend((ref, mode) for ref in chosen)
+        excluded.update(chosen)
+    rng.shuffle(samples)
+    return samples
+
+
+def _save_samples(mixture, count, output_dir, main_samples=None):
     from .v00_eef_lerobot import write_atomic
 
-    samples = select_validation_samples(mixture, count)
+    if main_samples is None:
+        samples = select_validation_samples(mixture, count)
+        path = Path(output_dir) / 'validation_samples.json'
+    else:
+        pairs = select_geometry_samples(mixture, count, main_samples)
+        samples = [ref for ref, mode in pairs]
+        path = Path(output_dir) / 'validation_geometry_samples.json'
     manifest = {
         'index_fingerprint': mixture.index['fingerprint'], 'seed': mixture.seed, 'sample_limit': count,
         'source_names': [source['name'] for source in mixture.sources],
@@ -124,7 +172,9 @@ def _save_samples(mixture, count, output_dir):
         'columns': ['source_index', 'subset_index', 'episode_index', 'frame_index'],
         'samples': [list(row) for row in samples],
     }
-    path = Path(output_dir) / 'validation_samples.json'
+    if main_samples is not None:
+        manifest['modes'] = [mode for ref, mode in pairs]
+        manifest['sample_limit_per_type'] = manifest.pop('sample_limit')
     if path.exists():
         if json.loads(path.read_text()) != manifest:
             raise ValueError(f'Validation samples differ from this run\'s saved manifest: {path}')
@@ -134,28 +184,30 @@ def _save_samples(mixture, count, output_dir):
 
 
 class _ValidationSamples(Dataset):
-    def __init__(self, mixture, samples):
+    def __init__(self, mixture, samples, include_targets=False):
         self.mixture = mixture
         self.samples = samples
+        self.include_targets = include_targets
 
     def __len__(self):
         return len(self.samples)
 
     def __getitem__(self, index):
-        sample = self.mixture.validation_sample(*self.samples[index])
+        sample = self.mixture.validation_sample(*self.samples[index], include_cot_targets=self.include_targets)
         sample['validation_index'] = index
         return sample
 
 
-def build_pim_validation_dataloader(cfg, train_dataloader, output_dir, accelerator):
+def build_pim_validation_dataloader(cfg, train_dataloader, output_dir, accelerator, *, main_samples=None):
     """Use the training collator, but shard sample IDs before batching, without padding."""
     mixture = train_dataloader.dataset
-    count = cfg.trainer.get('eval_num_samples', 4096)
+    count = (cfg.trainer.get('eval_num_samples', 4096) if main_samples is None
+             else cfg.trainer.get('eval_cot_geometry_per_type', 0))
     if dist.is_initialized():
         result = [None, None]
         if dist.get_rank() == 0:
             try:
-                result[0] = _save_samples(mixture, count, output_dir)
+                result[0] = _save_samples(mixture, count, output_dir, main_samples)
             except Exception as exc:
                 result[1] = f'{type(exc).__name__}: {exc}'
         dist.broadcast_object_list(result, src=0)
@@ -163,8 +215,8 @@ def build_pim_validation_dataloader(cfg, train_dataloader, output_dir, accelerat
         if error:
             raise RuntimeError(f'Could not prepare PIM validation samples: {error}')
     else:
-        samples = _save_samples(mixture, count, output_dir)
-    dataset = _ValidationSamples(mixture, samples)
+        samples = _save_samples(mixture, count, output_dir, main_samples)
+    dataset = _ValidationSamples(mixture, samples, include_targets=cfg.trainer.get('eval_cot_generate', False))
     return DataLoader(
         dataset, batch_size=train_dataloader.batch_size, collate_fn=train_dataloader.collate_fn,
         sampler=range(accelerator.process_index, len(dataset), accelerator.num_processes),

@@ -261,7 +261,8 @@ class TrainerUtils:
         return num_params, num_trainable_params
 
     @staticmethod
-    def load_pretrained_backbones(model, checkpoint_path=None, reload_modules=None, *, verify_action_model=False, verify_backbone=False):
+    def load_pretrained_backbones(model, checkpoint_path=None, reload_modules=None, *, verify_action_model=False,
+                                  verify_backbone=False, drop_pretrained_lm_head=False):
         """
         load checkpoint:
         - if reload_modules is set, load by path part
@@ -270,6 +271,8 @@ class TrainerUtils:
         return:
             replace, loaded_modules: list of module paths that successfully loaded parameters; if global load, then ["<full_model>"]
         """
+        if drop_pretrained_lm_head and not verify_action_model:
+            raise ValueError("Removing the CoT output head requires verified action post-training")
         if verify_action_model and (not checkpoint_path or reload_modules):
             raise ValueError("Action expert verification requires a full pretrained checkpoint")
         if verify_backbone and (not checkpoint_path or reload_modules != "qwen_vl_interface"):
@@ -288,6 +291,11 @@ class TrainerUtils:
         except Exception as e:
             raise RuntimeError(f"❌ loading checkpoint failed: {e}")
 
+        if drop_pretrained_lm_head:
+            head = "qwen_vl_interface.model.lm_head.weight"
+            if head not in checkpoint or head in model.state_dict():
+                raise ValueError("Expected a CoT checkpoint and an action-only target model")
+            del checkpoint[head]
         loaded_modules = []
 
         if verify_backbone:

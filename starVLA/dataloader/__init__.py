@@ -43,6 +43,22 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
         vla_dataset_cfg = cfg.datasets.vla_data
         batch_size = resolve_batch_size(cfg, dist.get_world_size() if dist.is_initialized() else 1)
 
+        cot_prompt = aux_prompt = None
+        if cfg.get("framework", {}).get("cot_training_mode") == "robotwin_multiview_v1":
+            from starVLA.model.modules.vlm.GroundingPI import robotwin_aux_prompt
+
+            if dataset_py != "robotwin_eef_lerobot":
+                raise ValueError("robotwin_multiview_v1 requires robotwin_eef_lerobot")
+            aux_prompt = robotwin_aux_prompt(cfg)
+            cot_prompt = cfg.framework.get("action_prompt")
+        if cfg.get("framework", {}).get("cot_training_mode") == "pim_multiview_v1":
+            from starVLA.model.modules.vlm.GroundingPI import pim_cot_prompt
+
+            if dataset_py != "v00_eef_lerobot":
+                raise ValueError("pim_multiview_v1 requires v00_eef_lerobot")
+            cot_prompt = pim_cot_prompt(cfg)
+            vla_dataset_cfg.cot_profile = cfg.framework.cot_profile
+
         if dataset_py == "v00_eef_lerobot":
             # Accelerate shards global positions. Keep the sampler sequential and leave Decord unloaded.
             from starVLA.dataloader.v00_eef_lerobot import get_vla_dataset
@@ -99,14 +115,15 @@ def build_dataloader(cfg, dataset_py="lerobot_datasets_oxe"): # TODO now here on
                 and not cfg.framework.get("cot_loss_weight", 0)
                 and not cfg.framework.get("knowledge_insulation", False)
             )
-            if not standard_pim:
-                raise ValueError("preprocess_pim_multiview requires standard continuous-state PIM multiview training")
+            if not standard_pim and cot_prompt is None and aux_prompt is None:
+                raise ValueError("preprocess_pim_multiview requires standard PIM or pim_multiview_v1 training")
             processor = AutoProcessor.from_pretrained(cfg.framework.qwenvl.base_vlm, trust_remote_code=True)
             processor.tokenizer.padding_side = "left"
             if resolve_infra(cfg).uint8_processor:
                 processor.image_processor = rgb8_processor(processor.image_processor)
             collate_fn = partial(collate_pim_multiview, processor=processor,
-                                 template=vla_dataset_cfg.get("CoT_prompt", "{instruction}"))
+                                 template=vla_dataset_cfg.get("CoT_prompt", "{instruction}"),
+                                 cot_prompt=cot_prompt, aux_prompt=aux_prompt)
         dataloader_kwargs = {
             "batch_size": batch_size,
             "collate_fn": collate_fn,

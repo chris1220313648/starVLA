@@ -67,6 +67,184 @@ def test_multiview_batch_order_and_padding(interface):
     assert 'labels' not in output
 
 
+@pytest.fixture
+def pim_cot_config(tmp_path):
+    return OmegaConf.create({
+        'output_dir': str(tmp_path),
+        'framework': {
+            'name': 'GroundingPIPI05', 'cot_training_mode': 'pim_multiview_v1',
+            'cot_profile': 'language_action', 'cot_loss_weight': .1, 'vlm_attention_mode': 'causal',
+            'qwenvl': {'base_vlm': 'unused', 'attn_implementation': 'sdpa'},
+            'action_model': {'state_representation': 'continuous_expert_token', 'action_dim': 20,
+                             'state_dim': 20, 'action_horizon': 3, 'expert_width': 16, 'expert_mlp_dim': 32},
+        },
+        'datasets': {'vla_data': {
+            'preprocess_pim_multiview': True, 'image_input_mode': 'multi_view', 'per_device_batch_size': 2,
+            'CoT_prompt': 'Input: {instruction}', 'num_workers': 0, 'pin_memory': False,
+        }},
+    })
+
+
+@pytest.mark.parametrize('profile', ['general', 'bbox', 'bbox_point', 'language_action', 'all',
+                                     'camera_pose', 'pose', 'all_camera_pose', 'all_pose'])
+def test_pim_cot_profile_contract(pim_cot_config, profile):
+    from starVLA.dataloader import build_dataloader
+    from starVLA.dataloader.pim_cot import PIM_COT_PROMPTS
+    from starVLA.model.modules.vlm.GroundingPI import pim_cot_prompt
+
+    cfg = pim_cot_config
+    cfg.framework.cot_profile = profile
+    assert pim_cot_prompt(cfg) == PIM_COT_PROMPTS[profile]
+    cfg.datasets.vla_data.cot_profile = 'mismatched'
+    with pytest.raises(ValueError, match='disagree'):
+        build_dataloader(cfg, dataset_py='v00_eef_lerobot')
+
+
+@pytest.mark.parametrize(('robotwin', 'profile'), [
+    (False, 'language_action'), (False, 'camera_pose'), (True, 'language_action'), ('bbox_motion', 'language_action'),
+])
+def test_pim_multiview_cot_training_and_public_prediction(interface, monkeypatch, pim_cot_config, robotwin, profile):
+    import numpy as np
+    from PIL import Image
+    from transformers import Qwen3Config
+    from transformers.models.qwen3.modeling_qwen3 import Qwen3Model
+    from starVLA.dataloader import build_dataloader
+    from starVLA.dataloader.pim_cot import PIM_COT_FRAMES, PIM_COT_PROMPTS
+    from starVLA.model.framework.VLM4A import GroundingPIPI05 as pi05
+
+    torch.manual_seed(41)
+    cfg = pim_cot_config
+    cfg.framework.cot_profile = profile
+    answer = ('Camera:<538><497><547><681><196><803><320>' if profile == 'camera_pose'
+              else '<motion>Right arm: move up 2 cm, open gripper</motion>')
+    rows = [dict(lang='pick towel', image=[Image.new('RGB', (112, 56))] * n,
+                 image_labels=['head', 'wrist'][:n], state=np.zeros((1, 20)), action=np.zeros((3, 20)),
+                 action_mask=np.ones((3, 20), bool), cot_coordinate_frame=PIM_COT_FRAMES[profile], cot=cot)
+            for n, cot in [(2, answer), (1, None)]]
+
+    class Dataset(list):
+        def save_dataset_statistics(self, path):
+            pass
+
+    if robotwin:
+        cfg.framework.cot_training_mode = 'robotwin_multiview_v1'
+        cfg.framework.cot_prompt = 'Use the first image. World XYZ.\n'
+        cfg.framework.cot_profile = cfg.datasets.vla_data.cot_profile = profile = 'groundingpi_extended'
+        cfg.datasets.vla_data.dataset_py = 'robotwin_eef_lerobot'
+        for i, row in enumerate(rows):
+            row.update(lang=f'pick towel {i}', image=row['image'][:1] * 3,
+                       image_labels=['head', 'left', 'right'], cot_coordinate_frame='head_xyxy_999_world_tcp_v1')
+        if robotwin == 'bbox_motion':
+            from starVLA.dataloader.pim_cot import LANGUAGE_ACTION_PROMPT, ROBOTWIN_BBOX_MOTION_FRAME, ROBOTWIN_BOX_PROMPT
+            cfg.framework.cot_profile = cfg.datasets.vla_data.cot_profile = profile = 'pim_bbox_motion'
+            cfg.framework.action_prompt = LANGUAGE_ACTION_PROMPT
+            cfg.framework.cot_prompt = ROBOTWIN_BOX_PROMPT
+            for i, row in enumerate(rows):
+                box = '<|object_ref_start|>cup<|object_ref_end|><|box_start|><1><2><3><4><|box_end|>\n'
+                row.update(cot_has_bbox=i == 0, cot_coordinate_frame=ROBOTWIN_BBOX_MOTION_FRAME,
+                           cot=(box if not i else '') + '<motion>Right arm: open gripper</motion>')
+        monkeypatch.setattr('examples.simBenchmarks.Robotwin.train_files.robotwin_eef_lerobot_dataset.get_vla_dataset',
+                            lambda **_: Dataset(rows))
+    else:
+        monkeypatch.setattr('starVLA.dataloader.v00_eef_lerobot.get_vla_dataset', lambda **_: Dataset(rows))
+    monkeypatch.setattr('transformers.AutoProcessor.from_pretrained', Mock(return_value=interface.processor))
+    loader = build_dataloader(cfg, dataset_py='robotwin_eef_lerobot' if robotwin else 'v00_eef_lerobot')
+    assert cfg.datasets.vla_data.cot_profile == profile
+    batch = next(iter(loader))
+    if robotwin:
+        rows = [next(row for row in rows if row['lang'] == e['lang']) for e in batch]
+        assert any(cfg.framework.cot_prompt in t for t in interface.processor.tokenizer.texts)
+    else:
+        assert PIM_COT_PROMPTS[profile] in interface.processor.tokenizer.texts[0]
+    assert 'image' not in batch[0]
+
+    interface.config = cfg
+    interface.model = nn.Module()
+    interface.model.device = torch.device('cpu')
+    interface.model.model = nn.Module()
+    interface.model.model.language_model = Qwen3Model(Qwen3Config(
+        hidden_size=32, intermediate_size=64, num_hidden_layers=2, num_attention_heads=4,
+        num_key_value_heads=2, head_dim=8, vocab_size=256, attention_dropout=0.0))
+    interface.model.lm_head = nn.Linear(32, 256, bias=False)
+    monkeypatch.setattr(pi05, 'GroundingPIInterface', lambda _: interface)
+    model = pi05.GroundingPIPI05(cfg)
+    monkeypatch.setattr(model, '_embed_inputs', lambda x: model.language_model.embed_tokens(x.input_ids))
+    solutions = [e['cot'] for e in rows]
+    for answers in (solutions, None, [None, None]):
+        packed = model._prefix_inputs(batch, solutions=answers)
+        raw = model._prefix_inputs(rows, solutions=answers)
+        assert packed.keys() == raw.keys()
+        for k in raw:
+            torch.testing.assert_close(packed[k], raw[k])
+    noise, time = torch.randn(2, 3, 20), torch.tensor([.3, .7])
+    output = model(batch, noise=noise, time=time)
+    assert output['cot_samples'] == sum(bool(s) for s in solutions) and output['cot_loss'] > 0
+    torch.testing.assert_close(output['total_loss'], output['action_loss'] + .1 * output['cot_loss'])
+    output['total_loss'].backward()
+    assert interface.model.lm_head.weight.grad.norm() > 0
+    assert model.action_model.action_out_proj.weight.grad.norm() > 0
+
+    model.eval()
+    monkeypatch.setattr(torch.distributed, 'is_initialized', lambda: True)
+    monkeypatch.setattr(torch.distributed, 'all_reduce', Mock(side_effect=AssertionError('uneven validation')))
+    without_answers = [dict(e, cot=None) for e in batch]
+    with torch.no_grad():
+        labelled = model(batch, noise=noise, time=time)
+        assert labelled['cot_tokens'] == sum(len(s + '|end|') for s in solutions if s)
+        unlabelled = model(without_answers, noise=noise, time=time)
+        assert unlabelled['cot_samples'] == unlabelled['cot_loss'] == unlabelled['cot_tokens'] == 0
+        torch.testing.assert_close(output['action_loss'], unlabelled['action_loss'])
+        expected = model.predict_action(rows, noise=noise, num_inference_steps=1)
+        actual = model.predict_action(batch, noise=noise, num_inference_steps=1)
+        np.testing.assert_allclose(actual['normalized_actions'], expected['normalized_actions'])
+        with pytest.raises(ValueError, match='coordinates'):
+            model([dict(e, cot_coordinate_frame='incorrect') for e in batch], noise=noise, time=time)
+
+    public = model._prefix_inputs(rows)
+    if robotwin:
+        private = model._prefix_inputs(batch, solutions=solutions)
+        assert torch.equal(private.input_ids[private.prefix_mask], public.input_ids[public.attention_mask.bool()])
+        if robotwin == 'bbox_motion':
+            assert all(LANGUAGE_ACTION_PROMPT in t and ROBOTWIN_BOX_PROMPT not in t
+                       for t in interface.processor.tokenizer.texts)
+            for i, row in enumerate(batch):
+                setup = private.input_ids[i][private.cot_context_mask[i]]
+                assert ''.join(map(chr, setup.tolist())) == (ROBOTWIN_BOX_PROMPT if row['cot_has_bbox'] else '')
+                assert ''.join(chr(v) for v in private.labels[i].tolist() if v != -100) == row['cot'] + '|end|'
+            empty = [dict(e, cot_has_bbox=False, cot='<motion>Left arm: open gripper</motion>') for e in batch]
+            hidden = model._prefix_inputs(empty, solutions=[e['cot'] for e in empty])
+            assert not hidden.cot_context_mask.any()
+            with torch.no_grad():
+                torch.testing.assert_close(model._cot_velocity(empty, noise, time)[0],
+                                           model._cot_velocity(batch, noise, time)[0])
+        else:
+            assert all('Action: ' in t and 'World XYZ' not in t for t in interface.processor.tokenizer.texts)
+        assert (private.labels[private.cot_context_mask] == -100).all()
+        with torch.no_grad():
+            a, _, _ = model._cot_velocity(batch, noise, time)
+            b, _, _ = model._cot_velocity([dict(e, cot='changed') for e in batch], noise, time)
+            prefix, mask = model.prepare_prefix(batch)
+            c = model.velocity(prefix, mask, noise, time, state=model._continuous_state(batch))
+            torch.testing.assert_close(a, b)
+            torch.testing.assert_close(a, c)
+        return
+    interface.processor.tokenizer.pad_token_id = 0
+    interface.processor.tokenizer.decode = lambda ids, **kwargs: ''.join(map(chr, ids))
+    interface.model.generation_config = SimpleNamespace(eos_token_id=[1, 2])
+
+    def generate(**kwargs):
+        assert not kwargs['do_sample'] and not kwargs['synced_gpus'] and kwargs['use_cache']
+        assert 'labels' not in kwargs and 'prefix_mask' not in kwargs
+        for key, value in public.items():
+            torch.testing.assert_close(kwargs[key], value)
+        return torch.cat([kwargs['input_ids'], torch.tensor([[65, 2, 0], [60, 49, 62]])], dim=1)
+
+    interface.model.generate = generate
+    for items in (batch, without_answers, [dict(e, cot='changed', cot_targets={'secret': True}) for e in batch]):
+        assert model.predict_cot(items, max_new_tokens=3) == [
+            dict(text='A', truncated=False), dict(text='<1>', truncated=True)]
+
+
 def test_labels_cover_only_assistant_and_eos(interface):
     output = interface.build_qwenvl_inputs([[1], [2, 3]], ['short', 'long instruction'], ['ACTION', 'OTHER'])
     for row, expected in zip(output['labels'], ['ACTION|end|', 'OTHER|end|']):

@@ -1,4 +1,4 @@
-"""Per-forward mask layouts for standard PIM PI05 joint FlashAttention2 training."""
+"""Per-forward mask layouts for PIM PI05 joint FlashAttention2 training."""
 from dataclasses import dataclass
 
 import torch
@@ -44,17 +44,20 @@ class JointFlashMasks:
     action: FlashMaskLayout
 
     @classmethod
-    def from_batch(cls, prefix, suffix_length):
+    def from_batch(cls, prefix, suffix_length, *, text_mask=None):
+        """Use the public prefix for actions and optionally include answers in text self-attention."""
         batch_size = prefix.shape[0]
         action_keys = torch.cat((prefix, prefix.new_ones((batch_size, suffix_length))), dim=-1)
-        prefix_indices, prefix_offsets, max_prefix = _get_unpad_data(prefix)
-        action_indices, action_offsets, _ = _get_unpad_data(action_keys)
+        prefix_indices, prefix_offsets, max_prefix = _get_unpad_data(prefix if text_mask is None else text_mask)
+        action_indices, action_offsets, max_action = _get_unpad_data(action_keys)
         max_prefix = int(max_prefix)
+        # With teacher forcing the longest answer and longest public prefix may be in different rows.
+        max_action = max_prefix + suffix_length if text_mask is None else int(max_action)
         # Every row contributes exactly suffix_length action queries.
         query_offsets = torch.arange(batch_size + 1, dtype=torch.int32, device=prefix.device) * suffix_length
         return cls(
             prefix=FlashMaskLayout(prefix_indices, prefix_offsets, max_prefix, prefix_offsets, max_prefix,
                                    same_queries_and_keys=True),
-            action=FlashMaskLayout(action_indices, action_offsets, max_prefix + suffix_length,
+            action=FlashMaskLayout(action_indices, action_offsets, max_action,
                                    query_offsets, suffix_length, same_queries_and_keys=False),
         )

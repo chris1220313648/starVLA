@@ -22,7 +22,8 @@ from starVLA.model.framework.VLM4A.PI0 import _norm, _gated_residual
 from starVLA.model.framework.VLM4A._pim_flash_mask import FlashMaskLayout, JointFlashMasks
 from starVLA.model.modules.action_model.OpenPI_ActionHead import GemmaDims, OpenPI05ActionHead
 from starVLA.model.modules.vlm.GroundingPI import (
-    GroundingPIInterface, PimBatchPrefix, groundingpi_action_prompt, groundingpi_task_prompt,
+    GroundingPIInterface, PimBatchPrefix, groundingpi_action_prompt, groundingpi_task_prompt, pim_cot_prompt,
+    robotwin_aux_prompt, robotwin_setups,
 )
 from starVLA.model.modules.action_model.fast_ActionHeader import Fast_Action_Tokenizer
 from starVLA.model.pim_infra import resolve_infra
@@ -132,6 +133,14 @@ class PI05PrefixExpert(baseframework):
         return out.transpose(1, 2).flatten(2)
 
     @staticmethod
+    def _prefix_mlp_indices(layout, hidden):
+        # On H100, reusing the FA2 indices pays off from 10% padding.
+        if (isinstance(layout, FlashMaskLayout)
+                and 10 * layout.indices_k.numel() <= 9 * hidden.shape[0] * hidden.shape[1]):
+            return layout.indices_k
+        return None
+
+    @staticmethod
     def _finish(layer, hidden, attended, gate, cond, *, bf16_compute=False, prefix_indices=None):
         if bf16_compute:
             out = layer.self_attn.o_proj(attended)
@@ -141,8 +150,7 @@ class PI05PrefixExpert(baseframework):
         normalized, gate = _norm(layer.post_attention_layernorm, hidden, cond)
         if bf16_compute:
             out = layer.mlp(normalized)
-        elif prefix_indices is not None and prefix_indices.numel() <= 0.9 * normalized.shape[0] * normalized.shape[1]:
-            # On H100, reusing the FA2 indices pays off from 10% padding.
+        elif prefix_indices is not None:
             flat = normalized.to(layer.mlp.up_proj.weight.dtype).flatten(0, 1)
             valid_out = layer.mlp(flat.index_select(0, prefix_indices))
             out = valid_out.new_zeros(flat.shape).index_copy_(0, prefix_indices, valid_out).view_as(normalized)
@@ -157,7 +165,7 @@ class PI05PrefixExpert(baseframework):
         q, k, v, gate = self._qkv(layer, prefix, None, positions, prefix=True)
         # Last prefix output is unused: actions read the pre-attention K/V.
         if index < len(self.language_model.layers) - 1:
-            indices = mask.indices_k if self._pi05_infra.prefix_mlp_unpad and isinstance(mask, FlashMaskLayout) else None
+            indices = self._prefix_mlp_indices(mask, prefix) if self._pi05_infra.prefix_mlp_unpad else None
             attended = self._attend(q, k, v, mask, causal=self.vlm_attention_mode == 'causal')
             prefix = self._finish(layer, prefix, attended, gate, None, prefix_indices=indices)
         return prefix, k, v
@@ -234,16 +242,34 @@ class GroundingPIPI05(PI05PrefixExpert):
         if self.cot_loss_weight and self.knowledge_insulation:
             raise ValueError('CoT supervision and knowledge insulation cannot be combined')
         self.cot_training_mode = str(self.config.framework.get('cot_training_mode', 'legacy'))
+        # Kept in action-only exports, unlike the private CoT setup and language head.
+        self.action_prompt = self.config.framework.get('action_prompt')
+        # Existing CoT runs have both standard PIM optimization flags set, but use the A path.
+        self.cot_infra_benchmark = self.config.framework.get('cot_infra_benchmark', 'A')
+        if self.cot_infra_benchmark not in ('A', 'B', 'C'):
+            raise ValueError('framework.cot_infra_benchmark must be A, B or C')
+        if self.cot_infra_benchmark != 'A':
+            if (self.cot_training_mode != 'pim_multiview_v1' or self.vlm_attention_mode != 'causal'
+                    or self.attn_implementation != 'flash_attention_2' or not self.reuse_pim_attention_mask):
+                raise ValueError('cot_infra_benchmark B/C require pim_multiview_v1, causal flash_attention_2 '
+                                 'and reuse_pim_attention_mask')
+            if self.cot_infra_benchmark == 'C' and not resolve_infra(self.config).prefix_mlp_unpad:
+                raise ValueError('cot_infra_benchmark C requires enabled infra.prefix_mlp_unpad')
         self.cot_profile = str(self.config.framework.get('cot_profile', 'groundingpi_target_only'))
-        if self.cot_profile not in ('groundingpi_target_only', 'groundingpi_extended'):
-            raise ValueError('Unsupported cot_profile')
-        if data_cfg.get('cot_profile', self.cot_profile) != self.cot_profile:
-            raise ValueError('Dataset and model cot_profile disagree')
-        if self.cot_training_mode not in ('legacy', 'shared_canvas_v1', 'history_canvas_v1', 'separate_head_v1'):
-            raise ValueError('Unsupported cot_training_mode')
+        if self.cot_training_mode == 'pim_multiview_v1':
+            self.cot_prompt = pim_cot_prompt(self.config)
+        elif self.cot_training_mode == 'robotwin_multiview_v1':
+            self.cot_prompt = robotwin_aux_prompt(self.config)
+        else:
+            if self.cot_profile not in ('groundingpi_target_only', 'groundingpi_extended'):
+                raise ValueError('Unsupported cot_profile')
+            if data_cfg.get('cot_profile', self.cot_profile) != self.cot_profile:
+                raise ValueError('Dataset and model cot_profile disagree')
+            if self.cot_training_mode not in ('legacy', 'shared_canvas_v1', 'history_canvas_v1', 'separate_head_v1'):
+                raise ValueError('Unsupported cot_training_mode')
+            self.cot_prompt = str(self.config.framework.get('cot_prompt', ''))
         self.history_frames = int(data_cfg.get('history_frames', 0))
         self.config.datasets.vla_data.get('history_stride', 40)
-        self.cot_prompt = str(self.config.framework.get('cot_prompt', ''))
         if self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1') and (not self.cot_loss_weight or not self.cot_prompt.strip()):
             raise ValueError('Shared canvas CoT requires a positive loss weight and a prompt')
         self.state_representation = str(cfg.get('state_representation', 'discrete_text'))
@@ -279,12 +305,14 @@ class GroundingPIPI05(PI05PrefixExpert):
                    'decoder': self.action_model.action_out_proj.weight}
         if self.continuous_state:
             watched['state'] = self.action_model.state_encoder[0].weight
-        if self.knowledge_insulation:
+        if self.knowledge_insulation or self.cot_training_mode == 'robotwin_multiview_v1':
             watched['lm_head'] = self.qwen_vl_interface.model.lm_head.weight
         return watched
 
     def _prefix_prompts(self, examples):
-        prompts = ([groundingpi_action_prompt(e["lang"]) for e in examples]
+        if self.cot_training_mode == 'pim_multiview_v1':
+            return [groundingpi_action_prompt(e['lang'], self.cot_prompt) for e in examples]
+        prompts = ([groundingpi_action_prompt(e["lang"], self.action_prompt) for e in examples]
                    if self.continuous_state else
                    [state_prompt(e['lang'], e['state'], self.state_dim) for e in examples])
         if self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1'):
@@ -294,10 +322,13 @@ class GroundingPIPI05(PI05PrefixExpert):
     def _prefix_inputs(self, examples, solutions=None):
         if not examples:
             raise ValueError('At least one example is required')
+        aux_prompt = None
+        if self.cot_training_mode == 'robotwin_multiview_v1':
+            aux_prompt = robotwin_setups(examples, solutions, self.action_prompt, self.cot_prompt)
         if "pim_prefix" in examples[0]:
-            if solutions is not None:
-                raise ValueError("Prepared PIM multiview batches do not include assistant targets")
-            return PimBatchPrefix.inputs(examples, self.qwen_vl_interface.model.device)
+            cot_prompt = self.cot_prompt if self.cot_training_mode == 'pim_multiview_v1' else self.action_prompt
+            return PimBatchPrefix.inputs(examples, self.qwen_vl_interface.model.device, solutions=solutions,
+                                         interface=self.qwen_vl_interface, cot_prompt=cot_prompt, aux_prompt=aux_prompt)
         kwargs = dict(solutions=solutions, allow_missing_solutions=True) if solutions is not None else {}
         if 'pixel_values' in examples[0]:
             grids = [e['image_grid_thw'] for e in examples]
@@ -317,6 +348,10 @@ class GroundingPIPI05(PI05PrefixExpert):
         if any(not e['image'] for e in examples):
             raise ValueError('Each example requires images')
         images = to_pil_preserve([e['image'] for e in examples])
+        if aux_prompt:
+            if any(len(views) != 3 for views in images):
+                raise ValueError('RoboTwin auxiliary CoT requires three views')
+            kwargs['aux_prompt'] = aux_prompt
         if self.history_frames or self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1'):
             count = 5 if self.history_frames or self.cot_training_mode == 'history_canvas_v1' else 1
             if any(len(views) != count or any(im.size != (320, 384) for im in views) for views in images):
@@ -380,10 +415,11 @@ class GroundingPIPI05(PI05PrefixExpert):
             cache.append((k, v))
         return tuple(cache)
 
-    def _ki_layer(self, index, hidden, attention, positions):
+    def _ki_layer(self, index, hidden, attention, positions, prefix_indices=None):
         layer = self.language_model.layers[index]
         q, k, v, gate = self._qkv(layer, hidden, None, positions, prefix=True)
-        hidden = self._finish(layer, hidden, self._attend(q, k, v, attention, causal=self.vlm_attention_mode == 'causal'), gate, None)
+        attended = self._attend(q, k, v, attention, causal=self.vlm_attention_mode == 'causal')
+        hidden = self._finish(layer, hidden, attended, gate, None, prefix_indices=prefix_indices)
         return hidden, k, v
 
     def ki_attention(self, mask, labels):
@@ -443,8 +479,9 @@ class GroundingPIPI05(PI05PrefixExpert):
         fm_loss = F.mse_loss(velocity.float(), target.float())
         return {'action_loss': fm_loss, 'fast_token_loss': fast_loss, 'total_loss': fm_loss + fast_loss}
 
-    def _cot_joint_layer(self, index, hidden, suffix, cond, attention, prefix_mask, text_pos, action_pos):
-        hidden, k, v = self._ki_layer(index, hidden, attention, text_pos)
+    def _cot_joint_layer(self, index, hidden, suffix, cond, attention, prefix_mask, text_pos, action_pos,
+                         prefix_indices=None):
+        hidden, k, v = self._ki_layer(index, hidden, attention, text_pos, prefix_indices)
         # Actions only read public-prefix K/V; teacher-forced answers stay masked.
         suffix = self._action_layer(index, suffix, cond, action_pos, k, v, prefix_mask)
         return hidden, suffix
@@ -455,7 +492,8 @@ class GroundingPIPI05(PI05PrefixExpert):
         total_tokens = tokens.detach().clone()
         samples = tokens.new_tensor(sum(bool(e.get('cot')) for e in examples))
         world = 1
-        if torch.distributed.is_initialized():
+        # PIM validation shards may have different batch counts on different ranks.
+        if self.training and torch.distributed.is_initialized():
             torch.distributed.all_reduce(total_tokens)
             torch.distributed.all_reduce(samples)
             world = torch.distributed.get_world_size()
@@ -467,11 +505,23 @@ class GroundingPIPI05(PI05PrefixExpert):
             local_loss = local_loss + (reported / world - local_loss.detach())
         return local_loss, samples
 
-    def _cot_velocity(self, examples, noisy, time):
-        if self.cot_training_mode not in ('shared_canvas_v1', 'history_canvas_v1', 'separate_head_v1'):
+    def _cot_velocity(self, examples, noisy, time, *, metrics=None):
+        if self.cot_infra_benchmark != 'A' and not self.training:
+            raise ValueError('cot_infra_benchmark B/C require training mode')
+        if self.cot_training_mode == 'pim_multiview_v1':
+            from starVLA.dataloader.pim_cot import PIM_COT_FRAMES
+
+            coordinate_frame = PIM_COT_FRAMES[self.cot_profile]
+        elif self.cot_training_mode == 'robotwin_multiview_v1':
+            from starVLA.dataloader.pim_cot import ROBOTWIN_BBOX_MOTION_FRAME
+            coordinate_frame = (ROBOTWIN_BBOX_MOTION_FRAME if self.cot_profile == 'pim_bbox_motion'
+                                else 'head_xyxy_999_world_tcp_v1')
+        elif self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1'):
+            coordinate_frame = 'composite_320x384_v1'
+        elif self.cot_training_mode == 'separate_head_v1':
+            coordinate_frame = 'head_camera_320x240_v1'
+        else:
             raise ValueError('CoT training requires an explicit coordinate-aware mode')
-        coordinate_frame = ('composite_320x384_v1' if self.cot_training_mode in ('shared_canvas_v1', 'history_canvas_v1')
-                            else 'head_camera_320x240_v1')
         if any(e.get('cot') and e.get('cot_coordinate_frame') != coordinate_frame for e in examples):
             raise ValueError(f'CoT labels must use {coordinate_frame} coordinates')
         inputs = self._prefix_inputs(examples, solutions=[e.get('cot') for e in examples])
@@ -479,13 +529,25 @@ class GroundingPIPI05(PI05PrefixExpert):
         mask, prefix_mask = inputs.attention_mask.bool(), inputs.prefix_mask.bool()
         attention, _ = self.ki_attention(mask, inputs.labels)
         # For missing answers all real tokens belong to the public prefix.
-        if not torch.equal(prefix_mask, mask & inputs.labels.eq(-100)):
+        expected_prefix = mask & inputs.labels.eq(-100)
+        if self.cot_training_mode == 'robotwin_multiview_v1':
+            expected_prefix &= ~inputs.cot_context_mask
+        if not torch.equal(prefix_mask, expected_prefix):
             raise ValueError('Assistant boundary and public prefix disagree')
         text_pos = (mask.long().cumsum(-1) - 1).clamp_min(0)
         _, action_pos = self._positions(prefix_mask)
         suffix, _, _, cond = self.action_model.embed_action_suffix(self._continuous_state(examples), noisy, time)
+        indices = None
+        if self.cot_infra_benchmark != 'A':
+            # Keep the complete answer for the vocabulary head. Only the public prefix feeds actions.
+            masks = JointFlashMasks.from_batch(prefix_mask, suffix.shape[1], text_mask=attention)
+            attention, prefix_mask = masks.prefix, masks
+            if self.cot_infra_benchmark == 'C':
+                indices = self._prefix_mlp_indices(attention, hidden)
+        # These per-batch decisions are outside the checkpointed layers and use only tensor metadata.
+        self.cot_infra_stats = dict(mask_reuse=isinstance(attention, FlashMaskLayout), mlp_unpad=indices is not None)
         for index in range(len(self.language_model.layers)):
-            args = (hidden, suffix, cond, attention, prefix_mask, text_pos, action_pos)
+            args = (hidden, suffix, cond, attention, prefix_mask, text_pos, action_pos, indices)
             if self.training and self.gradient_checkpointing:
                 hidden, suffix = checkpoint(partial(self._cot_joint_layer, index), *args, use_reentrant=False)
             else:
@@ -493,6 +555,8 @@ class GroundingPIPI05(PI05PrefixExpert):
         suffix, _ = _norm(self.action_model.norm, suffix, cond)
         velocity = self.action_model.decode_action_velocity(suffix)
         cot_loss, count = self._cot_loss(hidden, inputs.labels, examples)
+        if metrics is not None:
+            metrics['cot_tokens'] = inputs.labels[:, 1:].ne(-100).sum()
         return velocity, cot_loss, count
 
     def forward(self, examples, noise=None, time=None, **kwargs):
@@ -504,8 +568,10 @@ class GroundingPIPI05(PI05PrefixExpert):
         if self.knowledge_insulation:
             return self.ki_forward(examples, actions, noise, time)
         noisy, target, _, time = self.action_model.prepare_flow_targets(actions, noise, time)
+        output = {}
         if self.cot_loss_weight:
-            velocity, cot_loss, cot_samples = self._cot_velocity(examples, noisy, time)
+            velocity, cot_loss, cot_samples = self._cot_velocity(
+                examples, noisy, time, metrics=None if self.training else output)
         else:
             prefix, mask = self.prepare_prefix(examples)
             velocity = self.velocity(prefix, mask, noisy, time, state=self._continuous_state(examples))
@@ -517,11 +583,38 @@ class GroundingPIPI05(PI05PrefixExpert):
             loss = F.mse_loss(velocity.float()[valid], target.float()[valid])
         else:
             loss = F.mse_loss(velocity.float(), target.float())
-        output = {'action_loss': loss}
+        output['action_loss'] = loss
         if self.cot_loss_weight:
             output.update(cot_loss=cot_loss, cot_samples=cot_samples,
                           total_loss=loss + self.cot_loss_weight * cot_loss)
         return output
+
+    @torch.inference_mode()
+    def predict_cot(self, examples, *, max_new_tokens=512):
+        """Greedy decoding from public image and task tokens only, including for prepacked batches."""
+        if self.training or self.cot_training_mode != 'pim_multiview_v1':
+            raise ValueError('PIM CoT generation requires pim_multiview_v1 in eval mode')
+        if type(max_new_tokens) is not int or max_new_tokens <= 0:
+            raise ValueError('max_new_tokens must be a positive integer')
+        interface = self.qwen_vl_interface
+        inputs = self._prefix_inputs(examples)
+        if 'labels' in inputs or 'prefix_mask' in inputs:
+            raise ValueError('CoT generation requires an answer-free prefix')
+        tokenizer = interface.processor.tokenizer
+        generated = interface.generate(**inputs, do_sample=False, num_beams=1, use_cache=True,
+                                       synced_gpus=False, max_new_tokens=max_new_tokens,
+                                       pad_token_id=tokenizer.pad_token_id, return_dict_in_generate=False)
+        eos = interface.model.generation_config.eos_token_id
+        stops = set(eos if isinstance(eos, (tuple, list)) else [eos])
+        stops.add(tokenizer.pad_token_id)
+        rows = generated[:, inputs['input_ids'].shape[1]:].tolist()
+        result = []
+        for ids in rows:
+            end = next((i for i, token in enumerate(ids) if token in stops), len(ids))
+            # The grounding delimiters are themselves special tokens.
+            text = tokenizer.decode(ids[:end], skip_special_tokens=False, clean_up_tokenization_spaces=False)
+            result.append(dict(text=text, truncated=end == len(ids) and len(ids) >= max_new_tokens))
+        return result
 
     @torch.no_grad()
     def predict_action(self, examples, noise=None, num_inference_steps=None, **kwargs):

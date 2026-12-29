@@ -113,7 +113,8 @@ def extended_sources(sources):
     root, cot, cache = sources
     extended = cot/'datasets/groundingpi_extended'
     shutil.copytree(cot/'datasets/groundingpi_target_only', extended)
-    write_json(extended/'meta/cot_contract.json', dict(profile='groundingpi_extended', bbox_camera='observation.images.cam_high'))
+    write_json(extended/'meta/cot_contract.json', dict(profile='groundingpi_extended', bbox_camera='observation.images.cam_high',
+                                                      request='Return boxes and trajectories.'))
     (extended/'meta/model_visible_setup.txt').write_text('World XYZ, X/Y [-1,1] meters, Z [0,2] meters; 0-999.')
     path = extended/'data/chunk-000/file-000.parquet'
     rows = pd.read_parquet(path)
@@ -140,6 +141,29 @@ def test_extended_mapping_preserves_world_xyz_and_unlocalized_refs():
                 EXTENDED.replace('R:unknown', 'X:unknown'), EXTENDED + 'junk'):
         with pytest.raises(ValueError):
             map_extended_cot_to_composite(bad)
+
+
+def test_multiview_extended_preserves_action_data(extended_sources):
+    root, cot, cache = extended_sources
+    path = cot / 'datasets/groundingpi_extended/data/chunk-000/file-000.parquet'
+    answers = pd.read_parquet(path)
+    answers['annotation.cot'] = [EXTENDED.replace('<507>', f'<{i}>') for i in range(5)]
+    answers.to_parquet(path, index=False)
+    options = dict(image_input_mode='multi_view', action_representation='state_rel_so3')
+    baseline = cache.parent / 'baseline'
+    prepare(root, baseline, **options)
+    index = prepare(root, cache, cot, cot_profile='groundingpi_extended', **options)
+    assert 'World XYZ' in index['cot_prompt'] and 'Picture 1' in index['cot_prompt']
+    for name in ('dataset_statistics.json', 'state_action.f32'):
+        assert (baseline / name).read_bytes() == (cache / name).read_bytes()
+    before = RobotwinEEFLeRobotDataset(SimpleNamespace(data_root_dir=baseline, **options))
+    after = RobotwinEEFLeRobotDataset(SimpleNamespace(data_root_dir=cache, cot_profile='groundingpi_extended', **options))
+    for i in (3, 0, 4, 2, 1):
+        a, b = before[i], after[i]
+        for k in ('state', 'action', 'action_mask', 'image_labels', 'lang', 'episode_index', 'frame_index'):
+            np.testing.assert_array_equal(a[k], b[k])
+        assert len(b['image']) == 3 and all(x == y for x, y in zip(a['image'], b['image']))
+        assert b['cot'] == answers['annotation.cot'][i] and b['cot_coordinate_frame'] == 'head_xyxy_999_world_tcp_v1'
 
 
 def test_extended_uses_full_labels_and_isolates_cache(extended_sources):

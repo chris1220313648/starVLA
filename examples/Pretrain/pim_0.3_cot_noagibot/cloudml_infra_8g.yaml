@@ -1,0 +1,51 @@
+jobName: train-pear-cot-infra-8g-v1
+description: PIM 0.3 CoT infra benchmark on one node, A baseline, B mask reuse, C mask reuse and MLP unpadding, GBS 520, 20 warm-up and 100 timed updates per variant.
+accessType: PRIVATE
+queueId: "9773"
+priority: 8
+framework: pytorch
+preemptible: false
+rdma: false
+imageConfig:
+  imageUrl: micr.cloud.mioffice.cn/cloudml-preset/cuda:12.8.1-py3.12-ubuntu22.04-0.1
+  imageCommand: |-
+    set -eu
+    cd /robot/robot-ewm-exps/user/cjy/code/starVLA-19358bb
+    bash examples/Pretrain/pim_0.3_cot_noagibot/benchmark_infra_8g.sh
+resourceConfigs:
+  - nodeRole: worker
+    nodeNumber: 1
+    perNodeResourceSpec:
+      resourcePriority: GUARANTEED_PUBLIC
+      resourceName: cloudml.nv2gm403-8-8.20-220
+      resourceNumber: 8
+juiceFsMountConfigs:
+  - volume: robot-ewm-exps
+    juiceFsCluster: bj9-cloudml-ali2
+    subPath: /
+    mountPath: /robot/robot-ewm-exps
+    readOnly: false
+  - volume: robot-ewm-raw-data
+    juiceFsCluster: bj9-cloudml-ali2
+    subPath: /
+    mountPath: /robot/robot-ewm-raw-data
+    readOnly: true
+  - volume: robot-research-exp-0
+    juiceFsCluster: bj9-cloudml-ali2
+    subPath: /
+    mountPath: /robot/robot-research-exp-0
+    readOnly: true
+  - volume: robot-rfm
+    juiceFsCluster: bj9-cloudml-ali2
+    subPath: /
+    mountPath: /robot/robot-rfm
+    readOnly: true
+retryConfig:
+  enableRetry: false
+alertConfig:
+  enableAlert: true
+  alertItems:
+    - alertConditions: [START_RUNNING, SUCCEED, FAILED]
+      alertLevel: P2
+      alertReceivers:
+        persons: [chenjiayi11]

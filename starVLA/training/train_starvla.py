@@ -141,11 +141,13 @@ def prepare_data(cfg, accelerator, output_dir) -> DataLoader:
 
 
 class VLATrainer(TrainerUtils):
-    def __init__(self, cfg, model, vla_train_dataloader, optimizer, lr_scheduler, accelerator, validation_dataloader=None):
+    def __init__(self, cfg, model, vla_train_dataloader, optimizer, lr_scheduler, accelerator,
+                 validation_dataloader=None, geometry_dataloader=None):
         self.config = cfg
         self.model = model
         self.vla_train_dataloader = vla_train_dataloader
         self.validation_dataloader = validation_dataloader
+        self.geometry_dataloader = geometry_dataloader
         self.optimizer = optimizer
         self.lr_scheduler = lr_scheduler
         self.accelerator = accelerator
@@ -218,7 +220,8 @@ class VLATrainer(TrainerUtils):
             reload_modules = getattr(self.config.trainer, "reload_modules", None)
             self.model = self.load_pretrained_backbones(
                 self.model, pretrained_checkpoint, reload_modules=reload_modules, verify_action_model=verify_expert,
-                verify_backbone=self.config.trainer.get("verify_pretrained_backbone", False)
+                verify_backbone=self.config.trainer.get("verify_pretrained_backbone", False),
+                drop_pretrained_lm_head=self.config.trainer.get("drop_pretrained_lm_head", False),
             )
             self.completed_steps = 0
             self.resume_from_checkpoint = pretrained_checkpoint
@@ -247,7 +250,9 @@ class VLATrainer(TrainerUtils):
         if self.accelerator.is_main_process:
             save_format = getattr(self.config.trainer, "save_format", "pt")
             checkpoint_path = os.path.join(self.checkpoint_dir, f"steps_{self.completed_steps}")
-            _save_weights(_get_state_dict(self.accelerator, self.model), checkpoint_path + "_", save_format)
+            self.last_saved_path = _save_weights(
+                _get_state_dict(self.accelerator, self.model), checkpoint_path + "_", save_format
+            )
 
             summary_data = {"steps": self.completed_steps}
             with open(os.path.join(self.config.output_dir, "summary.jsonl"), "a") as f:
@@ -389,6 +394,11 @@ class VLATrainer(TrainerUtils):
             metrics = evaluate_pim(
                 _unwrap_model(self.accelerator, self.model), self.validation_dataloader,
                 self.accelerator.device, self.config.datasets.vla_data.get("seed", 42),
+                generate=self.config.trainer.get("eval_cot_generate", False),
+                max_new_tokens=self.config.trainer.get("eval_cot_max_new_tokens", 512),
+                geometry_dataloader=self.geometry_dataloader,
+                examples_per_type=self.config.trainer.get("eval_cot_examples_per_type", 8),
+                output_dir=self.config.output_dir, step=self.completed_steps,
             )
             step_metrics.update(metrics)
             step_metrics["timing/validation"] = time.perf_counter() - started
@@ -462,7 +472,14 @@ class VLATrainer(TrainerUtils):
             save_format = getattr(self.config.trainer, "save_format", "pt")
             final_checkpoint = os.path.join(self.config.output_dir, "final_model")
             os.makedirs(final_checkpoint, exist_ok=True)
-            _save_weights(_get_state_dict(self.accelerator, self.model), final_checkpoint + os.sep, save_format)
+            if self.config.trainer.get("link_final_checkpoint", False):
+                filename = WEIGHT_FILES[save_format]
+                target = Path(self.checkpoint_dir) / f"steps_{self.completed_steps}_{filename}"
+                if str(target) != getattr(self, "last_saved_path", None) or not target.is_file():
+                    raise RuntimeError("link_final_checkpoint requires a checkpoint saved at the final step")
+                (Path(final_checkpoint) / filename).symlink_to(os.path.relpath(target, final_checkpoint))
+            else:
+                _save_weights(_get_state_dict(self.accelerator, self.model), final_checkpoint + os.sep, save_format)
             logger.info(f"Training complete. Final model saved at {final_checkpoint}")
 
         _training_barrier(self.accelerator)
@@ -501,14 +518,34 @@ def main(cfg, *, dedicated_process=False) -> None:
     vla = build_framework(cfg)
     vla_train_dataloader = prepare_data(cfg=cfg, accelerator=accelerator, output_dir=output_dir)
     validation_dataloader = None
+    geometry_dataloader = None
     data = cfg.datasets.vla_data
-    if data.dataset_py == "v00_eef_lerobot" and data.get("validation_fraction", 0) > 0:
+    held_out = data.dataset_py == "v00_eef_lerobot" and data.get("validation_fraction", 0) > 0
+    generate = cfg.trainer.get("eval_cot_generate", False)
+    geometry_count = cfg.trainer.get("eval_cot_geometry_per_type", 0)
+    if type(generate) is not bool or type(geometry_count) is not int or geometry_count < 0:
+        raise ValueError("Expected boolean eval_cot_generate and nonnegative integer eval_cot_geometry_per_type")
+    if geometry_count:
+        from starVLA.dataloader.pim_cot import COMBINED_PROFILES
+        if not generate or cfg.framework.get("cot_profile") not in (*COMBINED_PROFILES, "bbox_point"):
+            raise ValueError("Geometry validation requires eval_cot_generate with combined or bbox_point CoT")
+    if generate:
+        if not held_out or cfg.framework.get("cot_training_mode") != "pim_multiview_v1":
+            raise ValueError("eval_cot_generate requires held-out PIM data and pim_multiview_v1")
+        limit = cfg.trainer.get("eval_cot_max_new_tokens", 512)
+        examples = cfg.trainer.get("eval_cot_examples_per_type", 8)
+        if type(limit) is not int or limit < 1 or type(examples) is not int or examples < 0:
+            raise ValueError("Expected positive integer eval_cot_max_new_tokens and nonnegative eval_cot_examples_per_type")
+    if held_out:
         interval = cfg.trainer.get("eval_interval")
         if type(interval) is not int or interval < 1:
             raise ValueError("Held-out PIM validation requires trainer.eval_interval to be a positive integer")
         from starVLA.dataloader import build_pim_validation_dataloader
 
         validation_dataloader = build_pim_validation_dataloader(cfg, vla_train_dataloader, output_dir, accelerator)
+        if geometry_count:
+            geometry_dataloader = build_pim_validation_dataloader(
+                cfg, vla_train_dataloader, output_dir, accelerator, main_samples=validation_dataloader.dataset.samples)
     optimizer, lr_scheduler = setup_optimizer_and_scheduler(model=vla, cfg=cfg)
 
     trainer = VLATrainer(
@@ -519,6 +556,7 @@ def main(cfg, *, dedicated_process=False) -> None:
         lr_scheduler=lr_scheduler,
         accelerator=accelerator,
         validation_dataloader=validation_dataloader,
+        geometry_dataloader=geometry_dataloader,
     )
 
     trainer.prepare_training()

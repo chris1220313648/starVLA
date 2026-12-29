@@ -6,7 +6,7 @@
 # ============================ Settings to edit ============================
 VERSION=pim_0.3           # Must equal this folder's name (checked). Names the data directory
                           # playground/Datasets/lowdim/<VERSION> and the checkpoint directory.
-RUN_NAME=                 # Checkpoint directory under playground/Checkpoints. Empty = <VERSION>
+RUN_NAME=${PIM_RUN_NAME:-} # Checkpoint directory under playground/Checkpoints. Empty = <VERSION>
 # Nodes, node rank, master address and GPUs per node are detected automatically, also when this
 # script is started by hand over ssh: they are read from the job's own startup environment
 # (/proc/1/environ: PET_NNODES / PET_NODE_RANK / MASTER_ADDR / MASTER_PORT) and from nvidia-smi.

@@ -11,14 +11,17 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[4]
 WORKSPACE = ROOT.parent.parent
-KIT = ROOT.parent / 'RoboScope-Kit'
+KIT = Path(os.environ.get('ROBOSCOPE_KIT_ROOT', ROOT.parent / 'RoboScope-Kit'))
 CACHE_SOURCE = WORKSPACE / 'experiments/roboscope-groundingpi/step50000_50x20_20261105'
 SUITES = ('demo_clean', 'demo_randomized')
 
 
 def digest(path):
+    h = hashlib.sha256()
     with path.open('rb') as stream:
-        return hashlib.file_digest(stream, 'sha256').hexdigest()
+        for block in iter(lambda: stream.read(1 << 20), b''):
+            h.update(block)
+    return h.hexdigest()
 
 
 def verify_cache(source, tasks, robotwin_revision):
@@ -45,8 +48,11 @@ def main():
     parser.add_argument('--cache-source', type=Path, default=CACHE_SOURCE)
     parser.add_argument('--check-cache', action='store_true')
     parser.add_argument('--pim', action='store_true', help='Use the PIM multi-view, chunk-relative RoboTwin policy')
-    parser.add_argument('--resume-after-smoke', action='store_true',
+    stages = parser.add_mutually_exclusive_group()
+    stages.add_argument('--resume-after-smoke', action='store_true',
                         help='Continue an interrupted run with completed smoke results and no full suites started')
+    stages.add_argument('--formal-only', action='store_true', help='Run full suites directly')
+    stages.add_argument('--smoke-only', action='store_true', help='Check one local episode per suite')
     parser.add_argument('--suites', nargs='+', choices=SUITES, default=list(SUITES))
     args = parser.parse_args()
     sys.path.insert(0, str(KIT / 'packages/roboscope-kit/src'))
@@ -61,7 +67,7 @@ def main():
     concurrency = len(gpus) if args.concurrency is None else args.concurrency
     if concurrency <= 0:
         parser.error('concurrency must be positive')
-    robotwin = WORKSPACE / 'simulation/RoboTwin'
+    robotwin = Path(os.environ.get('ROBOTWIN_ROOT', WORKSPACE / 'simulation/RoboTwin')).resolve()
 
     def check_cache():
         hashes = verify_cache(args.cache_source, ROBOTWIN_ALL_TASKS, revision(robotwin))
@@ -126,10 +132,15 @@ def main():
         manifest = json.loads((args.cache_source/'manifest.json').read_text())
         manifest['runtime']['seed_cache_dir'] = str(args.output/'seed-cache')
         manifest['runtime']['launcher_path'] = str(KIT/'benchmarks/robotwin/roboscope_robotwin_launcher.py')
+        if 'ROBOTWIN_ROOT' in os.environ:
+            manifest['runtime']['benchmark_root'] = str(robotwin)
+            manifest['runtime']['deploy_policy_path'] = str(robotwin/'policy/Your_Policy/deploy_policy.yml')
+        if 'ROBOTWIN_PYTHON' in os.environ:
+            manifest['runtime']['benchmark_python'] = os.environ['ROBOTWIN_PYTHON']
         manifest['defaults'].update(episodes=20, episode_shard_size=10, save_videos=False)
         write_json(args.output/'manifest.json', manifest)
         write_json(args.output/'policy.json', {'schema_version': 2, 'command': [
-            str(WORKSPACE/'envs/starvla/bin/python'), str(policy.resolve())],
+            os.environ.get('STARVLA_PYTHON', str(WORKSPACE/'envs/starvla/bin/python')), str(policy.resolve())],
             'cwd': str(ROOT)})
         write_json(args.output/'provenance.json', {
             'purpose': 'local environment evaluation; not official benchmark scores',
@@ -138,18 +149,19 @@ def main():
             'seed_cache_source': str(args.cache_source/'seed-cache'),
             'episodes_per_task': 20, 'gpus': gpus, 'autotune': False,
             'concurrency': concurrency, 'replicas': len(gpus),
-            'revisions': {name: revision(path) for name, path in {
-                'kit': KIT, 'starvla': ROOT, 'robotwin': robotwin}.items()},
+            'revisions': {'kit': revision(KIT), 'robotwin': revision(robotwin),
+                          'starvla': os.environ.get('STARVLA_SNAPSHOT_REVISION') or revision(ROOT)},
             'kit_diff': subprocess.check_output(['git', '-C', str(KIT), 'diff'], text=True),
             'started': provenance['started'] if args.resume_after_smoke else datetime.now(timezone.utc).isoformat()})
         env = dict(os.environ, CUDA_VISIBLE_DEVICES=args.gpus, STARVLA_ROOT=str(ROOT),
                    PYTHONPATH=os.pathsep.join([str(KIT/'packages/roboscope-kit/src'), str(ROOT)]),
-                   HF_HOME='/share/project/robot-rfm/cache/huggingface', HF_HUB_OFFLINE='1',
+                   HF_HOME=os.environ.get('HF_HOME', '/share/project/robot-rfm/cache/huggingface'), HF_HUB_OFFLINE='1',
                    TRANSFORMERS_OFFLINE='1', HF_DATASETS_OFFLINE='1', OMP_NUM_THREADS='1',
                    OPENBLAS_NUM_THREADS='1', MKL_NUM_THREADS='1', TOKENIZERS_PARALLELISM='false',
                    TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD='1', ROBOTWIN_SHARED_ENGINE='0',
                    GROUNDINGPI_VERIFY_PATH=marker, ROBOTWIN_INSTRUCTION_SEED_LIMIT='100')
-        for smoke in ((False,) if args.resume_after_smoke else (True, False)):
+        phases = (False,) if args.resume_after_smoke or args.formal_only else (True, False)
+        for smoke in ((True,) if args.smoke_only else phases):
             for suite in args.suites:
                 name = f'{suite}-smoke' if smoke else suite
                 summary['state'] = name

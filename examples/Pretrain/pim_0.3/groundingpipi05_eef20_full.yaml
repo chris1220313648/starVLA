@@ -13,6 +13,10 @@ swanlab:
 version_id: '0.21'
 framework:
   name: GroundingPIPI05
+  # Optional CoT supervision (see docs/pim_cot_formats.md). Enable all three settings together.
+  # cot_training_mode: pim_multiview_v1
+  # cot_profile: language_action  # general | bbox | bbox_point | language_action | all
+  # cot_loss_weight: 0.1
   vlm_attention_mode: causal
   reuse_pim_attention_mask: true
   infra:
@@ -40,6 +44,10 @@ framework:
 datasets:
   vla_data:
     dataset_py: v00_eef_lerobot
+    # Offline CoT defaults to each subset's cot/ folder. Optionally map source names
+    # to mirrored LeRobot roots. Only opt into legacy false masks for placeholder data.
+    cot_roots: {}
+    cot_allow_legacy_false_mask: false
     data_root_dir: null  # set by the launcher: this version's data copy in the node's /dev/shm
     data_mix: v00_eef20
     stats_key: v00_eef20

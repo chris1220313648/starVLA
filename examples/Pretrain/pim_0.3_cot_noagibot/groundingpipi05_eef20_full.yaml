@@ -1,0 +1,186 @@
+# GroundingPIPI05 multi-source pretraining mix on LeRobot v3 v0_0 EEF fields, no history frames.
+# State/action = left/right xyz + rot6d (converted online from wxyz quaternions) + gripper = 20-D.
+# To prepare on a separate machine, run compute_norm_stats.py on shared storage.
+run_id: null  # set by launch_multinode.sh
+run_root_dir: playground/Checkpoints
+seed: 42
+is_debug: false
+swanlab:
+  enabled: false
+  workspace: haofuly
+  project: pim
+  experiment_name: ${oc.env:PIM_VERSION,${run_id}}
+version_id: '0.21'
+framework:
+  name: GroundingPIPI05
+  cot_training_mode: pim_multiview_v1
+  cot_profile: all
+  cot_loss_weight: 0.1
+  vlm_attention_mode: causal
+  reuse_pim_attention_mask: true
+  infra:
+    enabled: true
+    action_bf16: true
+    action_out_tf32: true
+    prefix_mlp_unpad: true
+    uint8_processor: true
+    projector: original  # merged is experimental (vision gradient drift in the 32-GPU check)
+    vision_rope: compile
+  qwenvl:
+    backbone: groundingpi
+    base_vlm: /robot/robot-research-exp-0/user/swx/xr_zh/checkpoints/GroundingPI-nano-base-stage3
+    attn_implementation: flash_attention_2
+    enable_gradient_checkpointing: true
+    vit_gradient_checkpointing: true
+  action_model:
+    action_dim: 20
+    state_dim: 20
+    action_horizon: 32
+    expert_width: 1024
+    expert_mlp_dim: 4096
+    num_inference_steps: 10
+    state_representation: continuous_expert_token
+datasets:
+  vla_data:
+    dataset_py: v00_eef_lerobot
+    # Offline CoT defaults to each subset's cot/ folder. Optionally map source names
+    # to mirrored LeRobot roots. Only opt into legacy false masks for placeholder data.
+    cot_roots: {}
+    cot_allow_legacy_false_mask: true
+    data_root_dir: null  # set by the launcher: this version's data copy in the node's /dev/shm
+    data_mix: v00_eef20
+    stats_key: v00_eef20
+    # Allocate global batch slots by weight * valid frames. Shuffle each source without replacement.
+    sampling: weighted_without_replacement
+    # Sub-datasets are every directory with meta/info.json (metadata_audit/ copies are skipped).
+    # cameras: composite slots head/left/right -> ordered video-key candidates (missing -> black).
+    # Single-arm sources (right arm only) get a zero-filled, loss-masked left arm.
+    sources:
+      - name: molmoact2
+        segments_dir: /robot/robot-ewm-raw-data/user/cjy/first/pretrained_update/process_final_pim0.3_lifuhao/MolmoAct2-BimanualYAM/v00
+        path: /robot/robot-ewm-raw-data/user/cjy/first_edition/pretrained_v00/MolmoAct2-BimanualYAM-Dataset_Lerobotv3_eef_v0.0
+        video_root: /robot/robot-ewm-raw-data/user/cjy/first/origin/MolmoAct2-BimanualYAM-Dataset_Lerobotv3
+        video_layout: molmoact2
+        weight: 1.0
+      - name: robocoin
+        segments_dir: /robot/robot-ewm-raw-data/user/cjy/first/pretrained_update/process_final_pim0.3_lifuhao/robocoin/v00
+        path: /robot/robot-ewm-raw-data/user/cjy/first_edition/pretrained_v00/robocoin_Lerobotv3_unified_part_v0_0
+        video_root: /robot/robot-ewm-raw-data/user/cjy/first/origin/robocoin_Lerobotv3
+        video_layout: robocoin
+        weight: 1.0
+        # Exclude entire subsets where the annotated left head view differs from PIM’s right head view.
+        exclude_subsets:
+          - Galaxea_R1_Lite_classify_object_green_tablecloth
+          - Galaxea_R1_Lite_fold_towel_twice
+          - Galaxea_R1_Lite_mix_blue_yellow_large_test_tube
+          - Galaxea_R1_Lite_mix_blue_yellow_left_large_test_tube
+          - Galaxea_R1_Lite_mix_blue_yellow_left_small_test_tube
+          - Galaxea_R1_Lite_mix_blue_yellow_right
+          - Galaxea_R1_Lite_mix_color_large_test_tube
+          - Galaxea_R1_Lite_mix_color_small_test_tube
+          - Galaxea_R1_Lite_mix_red_blue_large_test_tube
+          - Galaxea_R1_Lite_mix_red_blue_left_large_test_tube
+          - Galaxea_R1_Lite_mix_red_blue_right
+          - Galaxea_R1_Lite_mix_red_yellow_large_test_tube
+          - Galaxea_R1_Lite_mix_red_yellow_left_large_test_tube
+          - Galaxea_R1_Lite_mix_red_yellow_right
+          - Galaxea_R1_Lite_move_mouse
+          - Galaxea_R1_Lite_pour_liquid_mrable_bar_counter
+          - Galaxea_R1_Lite_pour_powder_marble_bar_counter
+          - Galaxea_R1_Lite_pour_solid
+          - Galaxea_R1_Lite_pour_solid_marble_bar_counter
+          - Galaxea_R1_Lite_pour_water_black_tablecloth
+          - Galaxea_R1_Lite_storage_object_blue_plate
+          - Galaxea_R1_Lite_storage_object_brown_basket
+          - Galaxea_R1_Lite_storage_object_brown_bowl
+          - Galaxea_R1_Lite_storage_object_brown_plate
+          - Galaxea_R1_Lite_storage_object_dish
+          - Galaxea_R1_Lite_storage_object_gray_plate
+          - Galaxea_R1_Lite_storage_object_pink_bowl
+          - Galaxea_R1_Lite_storage_object_white_box
+          - Galaxea_R1_Lite_storage_object_yellow_basket
+          - Galaxea_R1_Lite_toggle_drawer_red
+          - Galaxea_R1_Lite_toggle_drawer_yellow
+      - name: droid
+        segments_dir: /robot/robot-ewm-raw-data/user/cjy/first/pretrained_update/process_final_pim0.3_lifuhao/droid/v00
+        path: /robot/robot-ewm-raw-data/user/cjy/first_edition/pretrained_v00/DreamZero-DROID-Data_Lerobotv3_v0_0
+        video_root: /robot/robot-rfm/open-data/robot_data/DreamZero-DROID-Data
+        video_layout: droid
+        weight: 1.0
+        cameras: {head: [left], left: [], right: [wrist]}
+      - name: interndata_a1_sim
+        segments_dir: /robot/robot-ewm-raw-data/user/cjy/first/pretrained_update/process_final_pim0.3_lifuhao/interdata-sim-a1/v00
+        path: /robot/robot-ewm-raw-data/user/cjy/first/pretrained_update/InternData-A1-sim_v0_0
+        video_root: /robot/robot-ewm-raw-data/user/cjy/first/origin/InternData-A1-sim_updated_lerobotv30
+        video_layout: interndata_a1_sim
+        weight: 0.1
+      - name: galbot
+        segments_dir: /robot/robot-ewm-raw-data/user/cjy/first/pretrained_update/process_final_pim0.3_lifuhao/galbot/v00
+        path: /robot/robot-ewm-raw-data/user/cjy/first_edition/pretrained_v00/galbot_Lerobotv3_v0_0
+        video_root: /robot/robot-ewm-raw-data/user/cjy/first/origin/galbot_Lerobotv3
+        video_layout: galbot
+        weight: 1.0
+      - name: rh20t
+        segments_dir: /robot/robot-ewm-raw-data/user/cjy/first/pretrained_update/process_final_pim0.3_lifuhao/rh20t_anno/v00
+        path: /robot/robot-ewm-raw-data/user/cjy/first_edition/pretrained_v00/RoboInter-Data/lerobot_rh20t_anno_v0_0
+        video_root: /robot/robot-ewm-raw-data/user/cjy/first/origin/RoboInter-Data_Lerobotv3/lerobot_rh20t_anno
+        video_layout: rh20t
+        weight: 1.0
+    # Full data: no subset or episode limits.
+    # Every eligible trajectory contributes to moments and the approximate q01/q99.
+    max_subsets_per_source: null
+    max_episodes_per_subset: null
+    stats_episodes_per_subset: all
+    stats_quantile_method: histogram
+    normalization: quantile
+    action_horizon: 32
+    # abs: absolute poses. state_rel_so3: xyz_k - xyz_t and R_k @ R_t^T (rot6d) relative to the
+    # current state t for every chunk step; grippers stay absolute.
+    action_representation: state_rel_so3
+    samples_per_epoch: null  # null = total frames
+    global_batch_size: 2080
+    # multi_view: one image per available view (head, left wrist, right wrist); missing views are
+    # left out. image_label_format is placed right before each image (Qwen add_vision_id style,
+    # 'Picture {index}: ' for plain numbering; view is Head View / Left-Wrist View /
+    # Right-Wrist View). Each view keeps its aspect ratio: sides snapped to multiples of image_factor
+    # (28 = patch 14 x 2x2 merge), area <= image_max_pixels (50176 -> <= 64 tokens per view;
+    # 640x360 -> 280x168 = 60 tokens). composite = previous single 320x384 canvas.
+    image_input_mode: multi_view
+    preprocess_pim_multiview: true
+    image_factor: 28
+    image_max_pixels: 50176
+    image_label_format: 'Picture {index} ({view}): '
+    invalid_video_ranges_file: null  # PIM 0.3’s original file contains only Agibot.
+    num_workers: 8
+    image_layout: picture_n_views_head_left_right
+    color_jitter: 0.0
+trainer:
+  max_train_steps: 100000
+  num_warmup_steps: 2000
+  health_check_interval: 100
+  save_interval: 5000
+  eval_interval: 1000000000
+  learning_rate:
+    base: 5.0e-05
+    qwen_vl_interface: 5.0e-05
+    action_model: 5.0e-05
+  freeze_modules: ''
+  loss_scale:
+    vla: 1.0
+    vlm: 0.0
+  gradient_accumulation_steps: 1
+  gradient_checkpointing: true
+  lr_scheduler_type: cosine_warmup_with_min_lr
+  scheduler_specific_kwargs:
+    warmup_lr_rate: 0.01
+    min_lr_rate: 1.0
+  gradient_clipping: 1.0
+  optimizer:
+    name: AdamW
+    betas:
+    - 0.9
+    - 0.95
+    eps: 1.0e-08
+    weight_decay: 0.0
+  weight_decay: 0.0
+  logging_frequency: 10

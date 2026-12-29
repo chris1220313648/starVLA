@@ -1,0 +1,52 @@
+jobName: train-pear-cot-noagibot-io16-h20e-v2
+description: PIM 0.3 six-source EEF20 pretraining with four CoT targets (weight 0.1), GBS 1040, prefetch 2 vs 4, 20+100 steps each.
+accessType: PRIVATE
+queueId: "3649"
+priority: 8
+framework: pytorch
+preemptible: false
+rdma: true
+imageConfig:
+  imageUrl: micr.cloud.mioffice.cn/cloudml-preset/cuda:12.8.1-py3.12-ubuntu22.04-0.1
+  imageCommand: |-
+    set -eu
+    cd /robot/robot-ewm-exps/user/cjy/code/starVLA-19358bb
+    export PIM_PREFETCH_BENCH=1 PIM_RUN_NAME=pear_io16_h20e_v2 PIM_NNODES=2 PIM_GPUS_PER_NODE=8
+    bash examples/Pretrain/pim_0.3_cot_noagibot/launch_multinode.sh --datasets.vla_data.global_batch_size 1040
+resourceConfigs:
+  - nodeRole: worker
+    nodeNumber: 2
+    perNodeResourceSpec:
+      resourcePriority: GUARANTEED_PUBLIC
+      resourceName: gpu.h20e-141.8r.type1
+      resourceNumber: 8
+juiceFsMountConfigs:
+  - volume: robot-ewm-exps
+    juiceFsCluster: bj9-cloudml-ali2
+    subPath: /
+    mountPath: /robot/robot-ewm-exps
+    readOnly: false
+  - volume: robot-ewm-raw-data
+    juiceFsCluster: bj9-cloudml-ali2
+    subPath: /
+    mountPath: /robot/robot-ewm-raw-data
+    readOnly: true
+  - volume: robot-research-exp-0
+    juiceFsCluster: bj9-cloudml-ali2
+    subPath: /
+    mountPath: /robot/robot-research-exp-0
+    readOnly: true
+  - volume: robot-rfm
+    juiceFsCluster: bj9-cloudml-ali2
+    subPath: /
+    mountPath: /robot/robot-rfm
+    readOnly: true
+retryConfig:
+  enableRetry: false
+alertConfig:
+  enableAlert: true
+  alertItems:
+    - alertConditions: [START_RUNNING, SUCCEED, FAILED]
+      alertLevel: P2
+      alertReceivers:
+        persons: [chenjiayi11]

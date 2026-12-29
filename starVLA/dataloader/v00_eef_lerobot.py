@@ -221,7 +221,30 @@ def weighted_quantiles(values, weights, qs):
     return out
 
 
-def decode_frame(path, timestamp):
+def _profile_frames(container, stream, timings):
+    # Same demux/decode sequence as PyAV InputContainer.decode. Measure native
+    # file access + demux separately from codec work without replacing AVIO.
+    packets = container.demux(stream)
+    try:
+        while True:
+            start = time.perf_counter()
+            try:
+                packet = next(packets)
+            except StopIteration:
+                return
+            finally:
+                timings['read_s'] += time.perf_counter() - start
+            start = time.perf_counter()
+            try:
+                decoded = packet.decode()
+            finally:
+                timings['decode_s'] += time.perf_counter() - start
+            yield from decoded
+    finally:
+        packets.close()
+
+
+def decode_frame(path, timestamp, timings=None):
     """Decode the frame nearest to ``timestamp`` seconds.
 
     Single-threaded on purpose: with FFmpeg's automatic thread count, AV1 (dav1d) decoder
@@ -229,12 +252,20 @@ def decode_frame(path, timestamp):
     threads until allocation fails. One thread is also faster for a single 360p frame.
     """
     import av
+    if timings is not None:
+        start = time.perf_counter()
+        timings['views'] += 1
     with av.open(str(path)) as container:
         stream = container.streams.video[0]
         stream.codec_context.thread_count = 1
         time_base = float(stream.time_base)
         container.seek(int(timestamp / time_base), stream=stream, backward=True, any_frame=False)
-        frames, best = container.decode(stream), None
+        if timings is not None:
+            timings['read_s'] += time.perf_counter() - start
+            frames = _profile_frames(container, stream, timings)
+        else:
+            frames = container.decode(stream)
+        best = None
         try:
             for item in frames:
                 current = float(item.pts * time_base)
@@ -246,7 +277,12 @@ def decode_frame(path, timestamp):
             frames.close()
         if best is None or best[0] > 1.0:
             raise ValueError(f'No frame near {timestamp:.3f}s in {path}')
-        return best[1].to_ndarray(format='rgb24')
+        if timings is None:
+            return best[1].to_ndarray(format='rgb24')
+        start = time.perf_counter()
+        rgb = best[1].to_ndarray(format='rgb24')
+        timings['decode_s'] += time.perf_counter() - start
+        return rgb
 
 
 class VideoSampleError(RuntimeError):
@@ -302,7 +338,7 @@ class VideoReader:
             last = now
         self.counts[key] = (total, last)
 
-    def read(self, path, timestamp, view, *, source, index, attempt):
+    def read(self, path, timestamp, view, *, source, index, attempt, timings=None):
         import av
         if self.pid != os.getpid():
             # Install PyAV's FFmpeg callback even when another library selected stderr output.
@@ -323,6 +359,8 @@ class VideoReader:
             # avoids sending thousands of records through the rank's Python/Rich log handlers.
             with av.logging.Capture(local=True) as native:
                 try:
+                    if timings is not None:
+                        return decode_frame(path, timestamp, timings)
                     return decode_frame(path, timestamp)
                 finally:
                     if native:
@@ -444,6 +482,17 @@ def episode_table(meta):
     else:
         table = join_episode_table(meta, spec)
     table = table.sort_values('episode_index')
+    # The EEF-only delivery drops per-row IDs. Retain the physical row
+    # boundaries, including short episodes, before applying the cleaning index.
+    if meta.get('video_layout') and meta['video_layout'] != 'interndata_a1_sim':
+        bounds = read_episode_meta(meta['root'], ['episode_index', 'dataset_from_index', 'dataset_to_index'])
+        table = table.merge(bounds, on='episode_index', how='left', validate='one_to_one')
+        if not (table.dataset_to_index - table.dataset_from_index == table.length).all():
+            raise ValueError(f"{meta['root']}: episode length disagrees with row boundaries")
+        ordered = table.sort_values('dataset_from_index')
+        if not np.array_equal(ordered.dataset_from_index, ordered.length.cumsum() - ordered.length):
+            raise ValueError(f"{meta['root']}: non-contiguous episode row boundaries")
+        return table.reset_index(drop=True)
     return table[table['length'] > 1].reset_index(drop=True)
 
 
@@ -548,10 +597,14 @@ def join_episode_table(meta, spec):
 # into ``data_root_dir/lowdim``; ``finalize`` then writes ``lowdim/COMPLETE`` and training
 # reads only the ~horizon rows of a sample through a memory map. Values are unchanged.
 LOWDIM_DIR = 'lowdim'
+HEAD_POSE = 'head_pose_in_armbase_xyz_wxyz'
 
 
 def lowdim_columns(meta):
-    return [field(k, arm, p) for arm in meta['arms'] for k in ('state', 'action') for p in ('pose', 'gripper')]
+    columns = [field(k, arm, p) for arm in meta['arms'] for k in ('state', 'action') for p in ('pose', 'gripper')]
+    if meta.get('has_head_pose'):
+        columns.append(HEAD_POSE)
+    return columns
 
 
 def lowdim_paths(meta, lowdim_dir):
@@ -601,15 +654,28 @@ def lowdim_arrays(meta, threads=8):
     starts = np.concatenate(([0], np.cumsum(lengths)[:-1])).astype(np.int64)
     episode_ids = table['episode_index'].to_numpy().astype(np.int64)
     columns, root = lowdim_columns(meta), Path(meta['root'])
+    source_columns = [name for name in columns if name != HEAD_POSE]
     by_file = {}
     for e, (chunk, file) in enumerate(zip(table['data/chunk_index'], table['data/file_index'])):
         by_file.setdefault((int(chunk), int(file)), []).append(e)
 
+    physical = table['dataset_from_index'].to_numpy() if 'dataset_from_index' in table else None
+
     def read(key):
         path = root / meta['data_path'].format(chunk_index=key[0], file_index=key[1])
-        data = pq.read_table(path, columns=['episode_index', 'frame_index', *columns])
-        return (path, data.column('episode_index').to_numpy(), data.column('frame_index').to_numpy(),
-                {c: _column_2d(data.column(c)) for c in columns})
+        if physical is not None:
+            data = pq.ParquetFile(path).read(columns=source_columns, use_threads=False)
+            if data.num_rows != sum(lengths[e] for e in by_file[key]):
+                raise ValueError(f'{path}: EEF file row count disagrees with episode metadata')
+            eps = frames = None
+        else:
+            data = pq.read_table(path, columns=['episode_index', 'frame_index', *source_columns])
+            eps, frames = data.column('episode_index').to_numpy(), data.column('frame_index').to_numpy()
+        cols = {c: _column_2d(data.column(c)) for c in source_columns}
+        if meta.get('has_head_pose'):
+            from starVLA.dataloader.pim_pose_data import read_head_poses
+            cols[HEAD_POSE] = read_head_poses(meta, path, data.num_rows)
+        return path, eps, frames, cols
 
     keys = list(by_file)
     first = read(keys[0])
@@ -624,6 +690,17 @@ def lowdim_arrays(meta, threads=8):
         for c, w, d in zip(columns, widths, dtypes):
             if cols[c].shape[1] != w or cols[c].dtype != d:
                 raise ValueError(f'{path}: {c} is {cols[c].dtype}[{cols[c].shape[1]}], first shard {d}[{w}]')
+        if physical is not None:
+            position = 0
+            first_row = min(physical[e] for e in by_file[key])
+            for e in sorted(by_file[key], key=physical.__getitem__):
+                if physical[e] != first_row + position:
+                    raise ValueError(f'{path}: non-contiguous EEF row ranges')
+                n = lengths[e]
+                for c, o, w in zip(columns, offsets[:-1], widths):
+                    out[starts[e]:starts[e] + n, o:o + w] = cols[c][position:position + n]
+                position += n
+            return
         groups = pd.DataFrame({'e': eps}).groupby('e', sort=False).indices
         for e in by_file[key]:
             n, pos = int(lengths[e]), groups.get(episode_ids[e])
@@ -711,11 +788,15 @@ def load_lowdim(meta, lowdim_dir):
     return episodes, lowdim, {c: (int(o), int(w)) for c, o, w in zip(columns, offsets[:-1], d['widths'].tolist())}
 
 
+class CoTAnnotationError(ValueError):
+    """A broken annotation mapping must not change the source sampling distribution."""
+
+
 class Subset:
-    """One LeRobot v3 root, read from its extracted compact copy (see ``lowdim_arrays``); only
-    videos come from the original files."""
-    def __init__(self, meta, lowdim_dir, max_episodes=None):
+    """A compact lowdim copy, original videos and optional per-episode CoT annotations."""
+    def __init__(self, meta, lowdim_dir, max_episodes=None, *, cot=None):
         self.meta = meta
+        self.cot = cot
         self.root = Path(meta['root'])
         self.episodes, self.lowdim, self.lowdim_columns = load_lowdim(meta, lowdim_dir)
         if max_episodes:
@@ -768,15 +849,8 @@ class Subset:
         return state, action, valid, present
 
     def video_segments(self, ep):
-        for view in VIEWS:
-            cam = self.meta['cameras'][view]
-            if cam is None:
-                yield view, None, 0.0
-                continue
-            key = f'observation.images.{cam}'
-            path = self.root / self.meta['video_path'].format(
-                video_key=key, chunk_index=int(ep[f'videos/{key}/chunk_index']), file_index=int(ep[f'videos/{key}/file_index']))
-            yield view, path, float(ep[f'videos/{key}/from_timestamp'])
+        from starVLA.dataloader.pim_video_sources import video_segments
+        yield from video_segments(self.meta, ep)
 
     def frame_images(self, ep, frame, read_video=None):
         images = []
@@ -815,13 +889,32 @@ class Subset:
         state, action, valid, present = self.window_vectors(e, ep, frame, frame + horizon)
         if not valid.any():
             return None  # last frame of a next-state dataset has no target
+        # The extrinsics are compacted with EEF20. Only videos and JSON sidecars need the original offset.
+        camera = None
+        if self.cot is not None and HEAD_POSE in self.lowdim_columns:
+            offset, width = self.lowdim_columns[HEAD_POSE]
+            camera = self.lowdim[int(self.starts[e]) + frame, offset:offset + width]
+        frame += int(ep.get('frame_offset', 0))  # original frame in the packed video and the CoT sidecars
+        mask = valid[:, None] & present[None]
+        # Motion descriptions need absolute poses in metres, before relative conversion and normalization.
+        cot_labels = {}
+        if self.cot is not None:
+            try:
+                cot_labels = self.cot.labels(self.meta, ep, frame, state[0], action, mask,
+                                             camera_in_base=camera,
+                                             include_targets=opts.get('include_cot_targets', False))
+            except (ValueError, KeyError, IndexError, TypeError) as exc:
+                raise CoTAnnotationError(
+                    f"{self.root}: invalid CoT for episode {ep['episode_index']}, frame {frame}: {exc}"
+                ) from exc
         if opts['representation'] == 'state_rel_so3':
             action = abs_to_state_rel_so3(action, state[0], self.meta['arms'])
-        mask = valid[:, None] & present[None]
         state = np.where(present, normalize(state[:1], stats['state']), 0).astype(np.float32)
         action = np.where(mask, normalize(action, stats['action']), 0).astype(np.float32)
-        frame += int(ep.get('frame_offset', 0))  # original frame in the packed video
         frames = self.frame_images(ep, frame, opts.get('read_video'))
+        timings = opts.get('timings')
+        if timings is not None:
+            start = time.perf_counter()
         if opts['image_input_mode'] == 'multi_view':
             # Natural aspect ratio per view; views the robot does not have are left out.
             kept = [(VIEW_LABELS[view], image) for view, image in zip(VIEWS, frames) if image is not None]
@@ -830,15 +923,22 @@ class Subset:
                       for _, image in kept]
         else:
             labels, images = None, [compose_image(frames)]
+        if timings is not None:
+            timings['resize_s'] += time.perf_counter() - start
         jitter = opts['color_jitter']
         if training and jitter:
+            if timings is not None:
+                start = time.perf_counter()
             for enhance in (ImageEnhance.Brightness, ImageEnhance.Contrast, ImageEnhance.Color):
                 factor = rng.uniform(1 - jitter, 1 + jitter)  # same factor for every view of the sample
                 images = [enhance(image).enhance(factor) for image in images]
+            if timings is not None:
+                timings['augment_s'] += time.perf_counter() - start
         tasks = [t for t in np.atleast_1d(ep['tasks']).tolist() if str(t).strip().lower() not in INVALID_TASKS]
         lang = (tasks[int(rng.integers(len(tasks)))] if training else tasks[0]) if tasks else ''
         result = dict(image=images, state=state, action=action, action_mask=mask, lang=lang,
-                      dataset_name=str(self.root), episode_index=int(ep['episode_index']), frame_index=frame)
+                      dataset_name=str(self.root), episode_index=int(ep['episode_index']), frame_index=frame,
+                      **cot_labels)
         if labels is not None:
             result['image_labels'] = labels
         return result
@@ -1000,6 +1100,13 @@ def source_roots(settings):
     result = []
     for i, source in enumerate(settings['sources']):
         roots = find_roots(source['path'])
+        excluded = set(source.get('exclude_subsets', ()))
+        if excluded:
+            by_name = {r.relative_to(source['path']).as_posix(): r for r in roots}
+            missing = excluded.difference(by_name)
+            if missing:
+                raise ValueError(f"Unknown excluded subsets in {source['name']}: {sorted(missing)}")
+            roots = [root for name, root in by_name.items() if name not in excluded]
         if settings['max_subsets_per_source']:
             rng = np.random.default_rng([seed, i])
             keep = sorted(rng.choice(len(roots), size=min(len(roots), settings['max_subsets_per_source']), replace=False))
@@ -1027,11 +1134,19 @@ def plan(data_cfg, work_dir, workers=32):
         for source, roots in zip(settings['sources'], source_roots(settings)):
             cameras = {**DEFAULT_CAMERAS, **(source.get('cameras') or {})}
             subsets = list(pool.map(lambda root: inspect_subset(root, cameras), roots))
+            if source.get('head_pose_dir'):
+                from starVLA.dataloader.pim_pose_data import prepare_head_poses
+                prepare_head_poses(source, subsets)
+            if source.get('video_layout'):
+                from starVLA.dataloader.pim_video_sources import configure_subset, prepare_source
+                list(pool.map(partial(configure_subset, source), subsets))
             for meta in subsets:
                 expected_frames.append(meta.pop('expected_frames'))
                 meta['episode_source'] = source.get('episode_source') or 'meta'
                 if settings.get('validation_fraction'):
                     meta['validation_key'] = [source['name'], str(Path(meta['root']).relative_to(source['path']))]
+            if source.get('video_layout'):
+                prepare_source(source, subsets, work_dir)
             if source.get('segments_dir'):
                 from starVLA.dataloader.v00_segments import prepare_segments
                 prepare_segments(source, subsets, work_dir.resolve())
@@ -1066,6 +1181,7 @@ def _build_subset(job):
     i, meta, cache, settings, threads = job
     try:
         data, arrays = lowdim_arrays(meta, threads)
+        meta.pop('head_pose_shards', None)  # training needs only the aligned lowdim column
         if 'segments' in meta:
             from starVLA.dataloader.v00_segments import compact
             data, arrays = compact(data, arrays, meta.pop('segments'))
@@ -1089,7 +1205,7 @@ def _build_subset(job):
             int(settings['seed'] or 42), settings['action_representation'], int(settings['action_horizon'] or 32))
     except Exception as exc:
         # An incomplete calculation must not silently remove a large dataset.
-        if settings.get('stats_quantile_method') == 'histogram' and not isinstance(exc, VideoAlignmentError):
+        if (settings.get('stats_quantile_method') == 'histogram' or meta.get('has_head_pose')) and not isinstance(exc, VideoAlignmentError):
             raise RuntimeError(f'Could not prepare {meta["root"]}: {exc}') from exc
         return i, dict(meta=meta, error=f'{type(exc).__name__}: {exc}')
     return i, dict(meta=meta, frames=frames, episodes=episodes, moments=moments, samples=samples,
@@ -1334,6 +1450,14 @@ class V00EEFMixture(Dataset):
     def __init__(self, data_cfg, training=True):
         sampling = data_cfg.get('sampling', 'weighted')
         normalization = data_cfg.get('normalization', 'legacy')
+        self.cot_profile = data_cfg.get('cot_profile')
+        self.cot_roots = {}
+        self.cot_allow_legacy_false_mask = False
+        if self.cot_profile and self.cot_profile != 'language_action':
+            self.cot_roots = dict(data_cfg.get('cot_roots') or {})
+            self.cot_allow_legacy_false_mask = data_cfg.get('cot_allow_legacy_false_mask', False)
+            if not isinstance(self.cot_allow_legacy_false_mask, bool):
+                raise ValueError('cot_allow_legacy_false_mask must be a boolean')
         data_cfg = plain_config(data_cfg)
         root = Path(data_cfg.data_root_dir)
         self.index = json.loads((root / 'index.json').read_text())
@@ -1358,6 +1482,16 @@ class V00EEFMixture(Dataset):
         self.max_episodes = data_cfg.get('max_episodes_per_subset')
         weights = {s['name']: float(s.get('weight', 1.0)) for s in data_cfg.sources}
         self.sources = self.index['sources']
+        if self.cot_profile:
+            from .pim_cot import PIM_COT_PROMPTS, POSE_PROFILES
+            if self.cot_profile not in PIM_COT_PROMPTS or self.opts['image_input_mode'] != 'multi_view':
+                raise ValueError('PIM CoT requires a supported profile and multi_view images')
+            if self.cot_profile in POSE_PROFILES and not any(
+                    m.get('has_head_pose') for s in self.sources if weights[s['name']] > 0 for m in s['subsets']):
+                raise ValueError('Pose CoT requires head_pose_dir on at least one active source. Rebuild the cache.')
+            for name, path in self.cot_roots.items():
+                if name not in weights or not Path(path).is_dir():
+                    raise ValueError(f'Unknown source or missing CoT root: {name}={path}')
         self.source_weights = np.array([weights[s['name']] for s in self.sources], dtype=np.float64)
         mass = self.source_weights * [s['frames'] for s in self.sources]
         if (self.source_weights < 0).any() or not np.isfinite(mass.sum()) or mass.sum() <= 0:
@@ -1368,6 +1502,7 @@ class V00EEFMixture(Dataset):
                          if s['frames'] else None for s in self.sources]
         self.length = int(data_cfg.get('samples_per_epoch') or self.index['total_frames'])
         self.loaded = OrderedDict()
+        self.profile_io = data_cfg.get('profile_io', False)
         self.video_reader = VideoReader(data_cfg.get('invalid_video_ranges_file'))
         self.failures = 0
         self.lowdim_dir = root / LOWDIM_DIR
@@ -1398,10 +1533,27 @@ class V00EEFMixture(Dataset):
     def save_dataset_statistics(self, path):
         Path(path).write_text(json.dumps(self.stats_all, indent=2) + '\n')
 
+    def cot_reader(self, si, ji):
+        if not self.cot_profile:
+            return None
+        from .pim_cot import PimCoT
+
+        source = self.sources[si]
+        meta = source['subsets'][ji]
+        root = Path(meta['root'])
+        if self.cot_roots:
+            base = self.cot_roots.get(source['name'])
+            root = Path(base) / root.relative_to(source['path']) if base else None
+        elif meta.get('video_layout'):
+            from starVLA.dataloader.pim_video_sources import cot_root
+            root = cot_root(meta)
+        return PimCoT(self.cot_profile, root, allow_legacy_false_mask=self.cot_allow_legacy_false_mask)
+
     def subset(self, si, ji):
         key = (si, ji)
         if key not in self.loaded:
-            self.loaded[key] = Subset(self.sources[si]['subsets'][ji], self.lowdim_dir, self.max_episodes)
+            meta = self.sources[si]['subsets'][ji]
+            self.loaded[key] = Subset(meta, self.lowdim_dir, self.max_episodes, cot=self.cot_reader(si, ji))
             if len(self.loaded) > 256:
                 self.loaded.popitem(last=False)
         self.loaded.move_to_end(key)
@@ -1413,7 +1565,7 @@ class V00EEFMixture(Dataset):
         ep = subset.episodes.iloc[subset.validation_row(episode_index)]
         return [(path, start) for _, path, start in subset.video_segments(ep) if path is not None]
 
-    def validation_sample(self, si, ji, episode_index, frame):
+    def validation_sample(self, si, ji, episode_index, frame, *, include_cot_targets=False):
         """Read exactly the requested held-out frame with training statistics and no augmentation."""
         subset = self.subset(si, ji)
         row = subset.validation_row(episode_index, frame)
@@ -1424,7 +1576,7 @@ class V00EEFMixture(Dataset):
             raise IndexError(f'{subset.root}: no validation target for episode {episode_index}, frame {frame}')
         source = self.sources[si]['name']
         read_video = partial(self.video_reader.read, source=source, index=frame, attempt=1)
-        options = dict(self.opts, training=False, read_video=read_video)
+        options = dict(self.opts, training=False, read_video=read_video, include_cot_targets=include_cot_targets)
         sample = subset.frame_sample(row, local_frame, self.horizon, self.stats, options)
         sample['source'] = source
         return sample
@@ -1437,6 +1589,7 @@ class V00EEFMixture(Dataset):
             si, ji, g = order.location(index)
         rng = np.random.default_rng([self.seed, index])
         error = None
+        profile = {} if getattr(self, 'profile_io', False) else None
         for attempt in range(1, 21):
             # Reopen the planned frame once. Persistent errors use the bounded legacy fallback.
             if order is None or attempt > 2:
@@ -1448,7 +1601,14 @@ class V00EEFMixture(Dataset):
             try:
                 subset = self.subset(si, ji)
                 options = dict(self.opts, read_video=read_video)
+                if profile is not None:
+                    timings = profile.setdefault(source, dict(read_s=0., decode_s=0., resize_s=0.,
+                                                             augment_s=0., views=0, attempts=0))
+                    timings['attempts'] += 1
+                    options.update(timings=timings, read_video=partial(read_video, timings=timings))
                 sample = subset.sample(rng, self.horizon, self.stats, options, g)
+            except CoTAnnotationError:
+                raise
             except Exception as exc:  # corrupt frame/video: resample, but never silently forever
                 error = exc
                 self.failures += 1
@@ -1459,6 +1619,8 @@ class V00EEFMixture(Dataset):
                 continue
             if sample is not None:
                 sample['source'] = source
+                if profile is not None:
+                    sample['io_profile'] = profile
                 return sample
         raise RuntimeError(f'Could not draw a valid sample for index {index}') from error
 

@@ -213,3 +213,148 @@ def test_manifest_loader_shards_without_padding_and_reuses_saved_rows(mixture, t
         indices.extend(rows)
     assert sorted(indices) == list(range(7))
     assert (run / 'validation_samples.json').is_file()
+
+
+def test_head_pose_cache_does_not_change_actions_or_apply_frame_offset_twice(mixture, tmp_path):
+    import pyarrow as pa
+    import pyarrow.parquet as pq
+    from starVLA.dataloader.pim_pose import encode_pose_tokens
+
+    cfg, baseline = mixture
+    cfg.image_input_mode = 'multi_view'
+    cfg.cot_profile = 'camera_pose'
+    with pytest.raises(ValueError, match='head_pose_dir'):
+        pim.V00EEFMixture(cfg)
+    directory = tmp_path / 'ready_v0_0'
+    directory.mkdir()
+    cfg.sources[0].head_pose_dir = str(directory)
+    cfg.data_root_dir = str(tmp_path / 'pose_cache')
+    frame_rows = pd.read_parquet(tmp_path / 'absolute/data/rows.parquet')
+    n = len(frame_rows)
+    poses = [[float(i / 200), 0., 0., 1., 0., 0., 0.] for i in range(n)]
+    poses[0] = [None] * 7
+    schema = pa.list_(pa.float32(), 7)
+    pq.write_table(pa.table({'extrinsics': pa.array(poses, type=schema)}), directory / 'poses.parquet')
+    pd.DataFrame([dict(view='head', source_shard='absolute/data/rows.parquet',
+                       source_video_key='observation.images.head', merged_file='poses.parquet',
+                       start=0, stop=n, rows=n, row_group=0, extrinsics_column='extrinsics')]).to_csv(
+                           directory / 'manifest.csv', index=False)
+    prepare(cfg, tmp_path / 'pose_work', 1)
+    train = pim.V00EEFMixture(cfg)
+    sub = train.subset(0, 0)
+    # The packed data is indexed by local frame. Only the video reference advances by the offset.
+    sub.episodes['frame_offset'] = 10
+    ep = sub.meta['validation_episodes'][0]
+    expected = baseline.validation_sample(0, 0, ep, 1)
+    sample = train.validation_sample(0, 0, ep, 11, include_cot_targets=True)
+    row = frame_rows.index[(frame_rows.episode_index == ep) & (frame_rows.frame_index == 1)][0]
+    assert sample['cot'] == 'Camera:' + encode_pose_tokens(np.float32(poses[row]))
+    assert sample['cot_targets']['poses']['Camera'] == pytest.approx(poses[row])
+    for key in ('state', 'action', 'action_mask'):
+        np.testing.assert_array_equal(sample[key], expected[key])
+    assert np.isnan(sub.lowdim[0, -7:]).all()
+    other = train.sources[1]['subsets'][0]['validation_episodes'][0]
+    assert train.validation_sample(1, 0, other, 0)['cot'] is None
+
+
+def test_pim_cot_raw_actions_and_external_sidecar_share_cache(mixture, tmp_path):
+    from starVLA.training.trainer_utils.config_tracker import wrap_config
+
+    cfg, baseline = mixture
+    cfg.image_input_mode = 'multi_view'
+    cfg.cot_profile = 'all'
+    mirror = tmp_path / 'annotations'
+    cfg.cot_roots = {'next': str(mirror)}
+    sub = baseline.sources[1]['subsets'][0]
+    episode = sub['validation_episodes'][0]
+    path = mirror / 'cot/general/chunk-000' / f'episode_{episode:06d}.json'
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(dict(episode_index=episode, fps=8, training_mask=True,
+                                    length=sub['validation_episode_lengths'][0] + 1,
+                                    segments=[dict(lo=1, hi=2, caption='Lift the object.')])))
+    train = pim.V00EEFMixture(wrap_config(cfg))
+    prev = baseline.validation_sample(1, 0, episode, 1)
+    row = train.validation_sample(1, 0, episode, 1)
+    # next-state pose targets and action grippers use different source rows.
+    steps = int(row['action_mask'][:, 0].sum())
+    gripper = 'open' if steps % 2 else 'close'
+    phrase = f'move forward {100 * steps} cm, {gripper} gripper'
+    assert row['cot'] == f'<subtask>Lift the object.</subtask>\n<motion>Left arm: {phrase}. Right arm: {phrase}</motion>'
+    assert 'cot' not in prev
+    for key in ('state', 'action', 'action_mask'):
+        np.testing.assert_array_equal(row[key], prev[key])
+    assert row['image_labels'] == ['Picture 1 (Head View): ']
+    assert train[0]['cot'].endswith('gripper</motion>')
+
+
+def test_cot_uses_original_frame_and_does_not_resample_misaligned_data(mixture):
+    cfg, baseline = mixture
+    cfg.cot_profile = 'general'
+    cfg.image_input_mode = 'multi_view'
+    cfg.cot_allow_legacy_false_mask = True
+    sample = baseline[0]
+    episode, frame = sample['episode_index'], sample['frame_index']
+    frame += 10
+    path = Path(sample['dataset_name']) / 'cot/general/chunk-000' / f'episode_{episode:06d}.json'
+    path.parent.mkdir(parents=True)
+    path.write_text(json.dumps(dict(episode_index=episode, fps=8, training_mask=False, length=20,
+                                    segments=[dict(lo=frame, hi=frame + 1, caption='Move.')])))
+    train = pim.V00EEFMixture(cfg)
+    source = next(i for i, s in enumerate(train.sources) if s['name'] == sample['source'])
+    subset = train.subset(source, 0)
+    subset.episodes['frame_offset'] = 10
+    assert train[0]['cot'] == '<subtask>Move.</subtask>'
+    subset.meta['fps'] = 12
+    with pytest.raises(pim.CoTAnnotationError, match='timeline'):
+        train[0]
+    assert train.failures == 0
+
+
+def test_geometry_manifest_is_held_out_unique_and_returns_unrounded_targets(mixture, tmp_path):
+    from starVLA.dataloader.pim_validation import build_pim_validation_dataloader
+
+    cfg, baseline = mixture
+    cfg.cot_profile = 'all'
+    cfg.image_input_mode = 'multi_view'
+    sub = baseline.subset(1, 0)
+    ep = sub.episodes.iloc[sub.validation_row(sub.meta['validation_episodes'][0])]
+    episode = int(ep['episode_index'])
+    folder = Path(cfg.sources[1].path) / 'cot/bbox_point/chunk-000'
+    folder.mkdir(parents=True)
+    boxes = [[i, i, i, [1.1, 1.2, 3.4, 4.5], [110, 120, 340, 450]] for i in (0, 1, int(ep['length']) - 1)]
+    target = dict(arm='right', label='cup', entity='E0', uid='goal')
+    pairs = [dict(target, target_index=0, box_index=i, box=b, mode='exact', frames=[b[0]], xyz_m=[[.1, 0., .2]])
+             for i, b in enumerate(boxes)]
+    pairs[0].update(mode='future', frames=[0, 1, 2], xyz_m=[[1., 0., 0.], [.1, .2, .3], [.4, .5, .6]])
+    video = dict(feature='observation.images.head', wh=[10, 10],
+                 start=round(ep['videos/observation.images.head/from_timestamp'] * 8))
+    record = dict(episode_index=episode, fps=8, length=int(ep['length']), training_mask=True,
+                  video=video, targets=[dict(target, boxes=boxes)], pairs=pairs + [pairs[0]])
+    (folder / f'episode_{episode:06d}.json').write_text(json.dumps(record))
+    train = pim.V00EEFMixture(cfg)
+    loader = DataLoader(train, batch_size=2, collate_fn=list)
+    config = OmegaConf.create(dict(trainer=dict(eval_cot_generate=True, eval_cot_geometry_per_type=128)))
+    rank = SimpleNamespace(process_index=0, num_processes=1)
+
+    def build(main):
+        return build_pim_validation_dataloader(config, loader, tmp_path, rank, main_samples=main)
+
+    # Ignore the last frame of this next-state dataset. The repeated pair is one annotation.
+    geom = build([])
+    assert set(geom.dataset.samples) == {(1, 0, episode, 0), (1, 0, episode, 1)}
+    assert geom.dataset.samples == build([]).dataset.samples
+    rows = {e['frame_index']: e for batch in geom for e in batch}
+    assert rows[0]['cot_targets']['wh'] == [10, 10]
+    box, = rows[0]['cot_targets']['boxes']
+    assert box['xyxy_px'] == boxes[0][3]
+    assert box['geometry'] == [dict(kind='traj', arm='right', frames=[1, 2], xyz_m=pairs[0]['xyz_m'][1:])]
+    assert 'cot_targets' not in train.validation_sample(1, 0, episode, 0)
+    assert rows[1]['cot_targets']['boxes'][0]['geometry'][0]['kind'] == 'point3d'
+    saved = tmp_path / 'validation_geometry_samples.json'
+    assert sorted(json.loads(saved.read_text())['modes']) == ['exact', 'future']
+    with pytest.raises(ValueError, match='manifest'):
+        build([(1, 0, episode, 0)])
+    saved.unlink()
+    assert build([(1, 0, episode, 0)]).dataset.samples == [(1, 0, episode, 1)]
+    saved.unlink()
+    assert len(build(geom.dataset.samples).dataset) == 0

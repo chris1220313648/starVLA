@@ -19,11 +19,19 @@ from torch.utils.data import Dataset
 from examples.simBenchmarks.Robotwin.robotwin_eef import pim_ode_start, EPS, ROTATION_DIMS, compose_image, image_frame_indices, normalize
 from examples.simBenchmarks.Robotwin.train_files.robotwin_eef_dataset import write_json
 from starVLA.dataloader import v00_eef_lerobot as pim
+from starVLA.dataloader.pim_cot import ROBOTWIN_BBOX_MOTION_FRAME, ROBOTWIN_BOX_PROMPT
+from examples.simBenchmarks.Robotwin.train_files.pim_bbox_motion import collect_boxes, motion_answer
 
 CAMERAS = ('cam_high', 'cam_left_wrist', 'cam_right_wrist')
 DEFAULT_DATASET = Path('/share/project/robot-rfm/robot-processed-data/lerobot_v3_data/robotwin2.0_EEF20_Lerobotv3')
 DEFAULT_COT = Path('/share/project/robot-rfm/robot-processed-data/lerobot_v3_data/robotwin2.0_Lerobotv3_cot/clean/20261029_v1')
-COT_PROFILES = ('groundingpi_target_only', 'groundingpi_extended')
+COT_PROFILES = ('groundingpi_target_only', 'groundingpi_extended', 'pim_bbox_motion')
+MULTIVIEW_FRAME = 'head_xyxy_999_world_tcp_v1'
+
+
+def cot_frame(mode):
+    return {'multi_view': MULTIVIEW_FRAME, 'composite': 'composite_320x384_v1',
+            'separate': 'head_camera_320x240_v1'}[mode]
 
 
 COMPOSITE_COT_PROMPT = (
@@ -181,18 +189,30 @@ class ShardCache:
 
 class CoTAnnotations:
     def __init__(self, root, sources, image_input_mode='composite', profile='groundingpi_target_only'):
-        if image_input_mode not in ('composite', 'separate'):
+        if image_input_mode not in ('composite', 'separate', 'multi_view'):
             raise ValueError(f'Unsupported image_input_mode: {image_input_mode}')
         self.image_input_mode = image_input_mode
-        if profile not in COT_PROFILES or (profile == 'groundingpi_extended' and image_input_mode != 'composite'):
-            raise ValueError('Extended CoT requires composite images; unsupported CoT profile or input mode')
+        if profile not in COT_PROFILES or (profile == 'groundingpi_extended' and image_input_mode == 'separate'):
+            raise ValueError('Extended CoT requires composite or multi_view images')
+        if image_input_mode == 'multi_view' and profile == 'groundingpi_target_only':
+            raise ValueError('Multi-view CoT requires groundingpi_extended or pim_bbox_motion')
+        if profile == 'pim_bbox_motion' and image_input_mode != 'multi_view':
+            raise ValueError('PIM boxes and motion require multi_view')
         self.profile = profile
         self.root = Path(root).resolve()
-        self.dataset = self.root / 'datasets' / profile
+        source_profile = 'general' if profile == 'pim_bbox_motion' else profile
+        self.dataset = self.root / 'datasets' / source_profile
         self.info = json.loads((self.dataset / 'meta/info.json').read_text())
         contract = json.loads((self.dataset / 'meta/cot_contract.json').read_text())
-        if contract['profile'] != profile or contract['bbox_camera'] != 'observation.images.cam_high':
+        if contract['profile'] != source_profile or contract['bbox_camera'] != 'observation.images.cam_high':
             raise ValueError('Expected matching CoT profile on the current head camera')
+        if profile == 'pim_bbox_motion':
+            self.aux_prompt = ROBOTWIN_BOX_PROMPT
+            entities = json.loads((self.root / 'shared/annotations/entity_catalog.json').read_text())
+            self.catalog = {e['episode_index']: {obj['name']: obj['label'] for obj in e['entities']} for e in entities}
+        elif image_input_mode == 'multi_view':
+            setup = (self.dataset / 'meta/model_visible_setup.txt').read_text().strip()
+            self.aux_prompt = f"Boxes refer to Picture 1 (Head View). {setup}\n{contract['request']}\n"
         mapping = pd.read_parquet(self.root / 'shared/annotations/episode_mapping.parquet')
         self.episodes = episode_metadata(self.dataset)
         lookup = {}
@@ -221,6 +241,8 @@ class CoTAnnotations:
         self.qc = ShardCache(['episode_index', 'frame_index', 'index', 'metadata_json', self.qc_column])
 
     def sample(self, episode_id, frame):
+        if self.profile == 'pim_bbox_motion':
+            raise ValueError('PIM motion requires the prepared EEF action window')
         cot_id = self.mapping[episode_id]
         meta = self.episodes[cot_id]
         relative = self.info['data_path'].format(chunk_index=int(meta['data/chunk_index']), file_index=int(meta['data/file_index']))
@@ -233,7 +255,7 @@ class CoTAnnotations:
         metadata = json.loads(qc['metadata_json'])
         answer = row['annotation.cot']
         available = bool(row['annotation.cot_available']) and isinstance(answer, str) and bool(answer.strip())
-        coordinate_frame = 'composite_320x384_v1' if self.image_input_mode == 'composite' else 'head_camera_320x240_v1'
+        coordinate_frame = cot_frame(self.image_input_mode)
         if available and self.image_input_mode == 'composite':
             answer = (map_extended_cot_to_composite if self.profile == 'groundingpi_extended' else map_cot_to_composite)(answer)
         qc_metadata = json.loads(qc[self.qc_column])
@@ -244,10 +266,16 @@ class CoTAnnotations:
                     cot_metadata=qc_metadata, cot_episode_index=cot_id)
 
 
-    def validate(self):
-        identities = ShardCache(['episode_index', 'frame_index', 'index'])
+    def validate(self, cache=None):
+        motion = self.profile == 'pim_bbox_motion'
+        self.bbox_stats = dict(box_frames=0, boxes=0, needs_review=0)
+        identities = ShardCache(['episode_index', 'frame_index', 'index'] + (['metadata_json'] if motion else []))
         eligible = 0
-        for cot_id in sorted(self.mapping.values()):
+        # Cache only the original answer strings, in EEF sample order. Shuffling otherwise
+        # decodes several large Parquet and QC shards for every training batch.
+        answers = []
+        for eid in sorted(self.mapping):
+            cot_id = self.mapping[eid]
             ep = self.episodes[cot_id]
             relative = self.info['data_path'].format(chunk_index=int(ep['data/chunk_index']), file_index=int(ep['data/file_index']))
             rows = self.answers.episode(self.dataset / relative, cot_id)
@@ -256,9 +284,24 @@ class CoTAnnotations:
                 np.testing.assert_array_equal(table.frame_index, np.arange(int(ep['length'])))
                 np.testing.assert_array_equal(table['index'], np.arange(int(ep['dataset_from_index']), int(ep['dataset_from_index']) + int(ep['length'])))
             valid = rows['annotation.cot_available'] & rows['annotation.cot'].fillna('').str.strip().ne('')
+            if motion:
+                if not valid.all():
+                    raise ValueError('Incomplete RoboTwin general annotation table')
+                answers.extend(collect_boxes(rows, qc, self.catalog[cot_id], self.bbox_stats))
+                eligible += len(rows)  # Every transition also gets an online motion label.
+                continue
             for answer in rows.loc[valid, 'annotation.cot'].unique():
                 (map_extended_cot_to_composite if self.profile == 'groundingpi_extended' else map_cot_to_composite)(answer)
             eligible += int(valid.sum())
+            if self.image_input_mode == 'multi_view':
+                if not valid.all():
+                    raise ValueError('Full RoboTwin extended CoT requires an answer for every transition')
+                answers.extend(rows['annotation.cot'])
+        if answers:
+            import pyarrow as pa
+            table = pa.table({'cot': answers})
+            with pa.ipc.new_file(str(cache / 'cot.arrow'), table.schema) as writer:
+                writer.write_table(table)
         return eligible
 
 
@@ -267,12 +310,17 @@ def source_fingerprint(root, cot_root, image_input_mode='composite', instruction
              *sorted((root / 'data').rglob('*.parquet')), *sorted((root / 'videos').rglob('*.mp4'))]
     if cot_root is not None:
         paths += sorted(Path(cot_root).rglob('*.parquet'))
-        paths += sorted((Path(cot_root) / 'datasets' / cot_profile / 'meta').glob('*.json'))
-        paths += [Path(cot_root) / 'datasets' / cot_profile / 'meta/model_visible_setup.txt']
+        source_profile = 'general' if cot_profile == 'pim_bbox_motion' else cot_profile
+        meta = Path(cot_root) / 'datasets' / source_profile / 'meta'
+        paths += sorted(meta.glob('*.json'))
+        paths += [meta / 'model_visible_setup.txt']
+        if cot_profile == 'pim_bbox_motion':
+            paths.append(Path(cot_root) / 'shared/annotations/entity_catalog.json')
     digest = hashlib.sha256()
     if cot_profile != 'groundingpi_target_only':
         digest.update(cot_profile.encode())
-        digest.update(EXTENDED_COMPOSITE_COT_PROMPT.encode())
+        if image_input_mode == 'composite':
+            digest.update(EXTENDED_COMPOSITE_COT_PROMPT.encode())
     if instruction_paths:
         digest.update(b'instruction_source=seen100_v1')
         with ThreadPoolExecutor(max_workers=16) as pool:
@@ -280,7 +328,8 @@ def source_fingerprint(root, cot_root, image_input_mode='composite', instruction
                 digest.update(str(path).encode())
                 digest.update(content)
     if cot_root is not None:
-        digest.update(('composite_320x384_v1' if image_input_mode == 'composite' else 'head_camera_320x240_v1').encode())
+        frame = ROBOTWIN_BBOX_MOTION_FRAME if cot_profile == 'pim_bbox_motion' else cot_frame(image_input_mode)
+        digest.update(frame.encode())
     for path in paths:
         if path.is_file():
             stat = path.stat()
@@ -360,8 +409,10 @@ def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite
     if action_representation not in pim.ACTION_REPRESENTATIONS:
         raise ValueError(f'Unsupported action_representation: {action_representation}')
     relative = action_representation == 'state_rel_so3'
-    if cot_profile not in COT_PROFILES or (cot_profile == 'groundingpi_extended' and (cot_root is None or image_input_mode != 'composite')):
-        raise ValueError('Extended CoT requires annotations and composite images; unsupported CoT profile or input mode')
+    if cot_profile == 'pim_bbox_motion' and (not relative or cot_root is None or image_input_mode != 'multi_view'):
+        raise ValueError('PIM boxes and motion require multi_view, state_rel_so3 and general annotations')
+    if cot_profile not in COT_PROFILES or (cot_profile == 'groundingpi_extended' and (cot_root is None or image_input_mode not in ('composite', 'multi_view'))):
+        raise ValueError('Extended CoT requires annotations and composite or multi_view images')
     if instruction_source not in ('default', 'seen'):
         raise ValueError(f'Unsupported instruction_source: {instruction_source}')
     if image_input_mode not in ('composite', 'separate', 'multi_view'):
@@ -400,7 +451,7 @@ def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite
                 raise ValueError('Invalid EEF state/action cache size')
             return saved
         cot = CoTAnnotations(cot_root, splits[roots[0]], image_input_mode, cot_profile) if cot_root is not None else None
-        cot_eligible = cot.validate() if cot is not None else 0
+        cot_eligible = cot.validate(cache) if cot is not None else 0
         rows, moments = [], {key: [] for key in ('state', 'action')}
         # Shuffled batches span many large parquet shards. Share a read-only float32
         # state/action table across workers, in the same episode order as the index.
@@ -438,8 +489,12 @@ def prepare(dataset_root, cache_root, cot_root=None, image_input_mode='composite
                       total_samples=sum(row['sample_length'] for row in rows), action_dim=20, state_dim=20, action_horizon=32,
                       image_hw=image_hw, quaternion_order='wxyz', cot_root=str(Path(cot_root).resolve()) if cot else None,
                       cot_episode_mapping=cot.mapping if cot else {}, cot_eligible_frames=cot_eligible,
-                      cot_coordinate_frame=(('composite_320x384_v1' if image_input_mode == 'composite' else 'head_camera_320x240_v1') if cot else None),
+                      cot_coordinate_frame=cot_frame(image_input_mode) if cot else None,
                       image_input_mode=image_input_mode, instruction_source=instruction_source)
+        if cot and image_input_mode == 'multi_view':
+            result.update(cot_prompt=cot.aux_prompt, cot_file='cot.arrow')
+            if cot_profile == 'pim_bbox_motion':
+                result.update(cot_coordinate_frame=ROBOTWIN_BBOX_MOTION_FRAME, bbox_stats=cot.bbox_stats)
         if relative:
             result['action_representation'] = action_representation
             stats['action_representation'] = action_representation
@@ -499,7 +554,20 @@ class RobotwinEEFLeRobotDataset(Dataset):
         profile = getattr(data_cfg, 'cot_profile', 'groundingpi_target_only')
         if profile != self.index.get('cot_profile', 'groundingpi_target_only'):
             raise ValueError('Dataset config and prepared cot_profile disagree')
-        if self.index['cot_root']:
+        self.cot_answers = None
+        self.bbox_motion = profile == 'pim_bbox_motion'
+        if self.bbox_motion and (not self.index.get('cot_file') or self.vectors is None):
+            raise ValueError('Missing RoboTwin motion cache')
+        if self.index.get('cot_file'):
+            import pyarrow as pa
+            mapped = pa.memory_map(str(Path(data_cfg.data_root_dir) / self.index['cot_file']), 'r')
+            self.cot_answers = pa.ipc.open_file(mapped).read_all().column('cot')
+            self.cot_offsets = {ep['episode_index']: end - ep['sample_length']
+                                for ep, end in zip(self.episodes, self.ends)}
+            expected_frame = ROBOTWIN_BBOX_MOTION_FRAME if self.bbox_motion else MULTIVIEW_FRAME
+            if len(self.cot_answers) != len(self) or self.index['cot_coordinate_frame'] != expected_frame:
+                raise ValueError('Invalid multi-view CoT cache')
+        elif self.index['cot_root']:
             source = Path(self.index['source']) / 'source_episodes.jsonl'
             self.cot = CoTAnnotations(self.index['cot_root'], [json.loads(s) for s in source.read_text().splitlines()],
                                       self.index.get('image_input_mode', 'composite'), profile)
@@ -570,6 +638,8 @@ class RobotwinEEFLeRobotDataset(Dataset):
         actions = np.stack(actions[np.minimum(positions, samples-1)])
         stats = self.stats[self.stats_key]
         state = np.asarray(states[frame])[None]
+        if self.bbox_motion:
+            motion = motion_answer(state[0], actions, valid)
         if self.action_representation == 'state_rel_so3':
             # Match the float64 reference rotation used to fit the quantiles, including stationary arms.
             actions = pim.abs_to_state_rel_so3(actions, state.astype(np.float64), pim.ARMS)
@@ -586,7 +656,15 @@ class RobotwinEEFLeRobotDataset(Dataset):
         if self.image_input_mode == 'multi_view':
             result['image_labels'] = [pim.DEFAULT_IMAGE_LABEL_FORMAT.format(index=i, view=pim.VIEW_LABELS[view])
                                       for i, view in enumerate(pim.VIEWS, 1)]
-        if self.cot is not None:
+        if self.cot_answers is not None:
+            # Use the actually selected window even if the static segment filter resampled it.
+            offset = self.cot_offsets[ep['episode_index']] + frame
+            answer = self.cot_answers[offset].as_py()
+            if self.bbox_motion:
+                result['cot_has_bbox'] = bool(answer)
+                answer = f'{answer}\n{motion}' if answer else motion
+            result.update(cot=answer, cot_coordinate_frame=self.index['cot_coordinate_frame'])
+        elif self.cot is not None:
             result.update(self.cot.sample(ep['episode_index'], frame))
         if self.instruction_source == 'seen':
             texts = ep['seen_instructions']
