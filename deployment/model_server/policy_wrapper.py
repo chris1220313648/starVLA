@@ -86,6 +86,12 @@ class PolicyServerWrapper:
             raise ValueError(
                 f"PolicyServerWrapper: no action_horizon or future_action_window_size found in model config for {self._ckpt_path}"
             )
+        data_cfg = model_cfg.get("datasets", {}).get("vla_data", {})
+        self._delta_flow = data_cfg.get("dataset_py") == "v00_eef_lerobot" and data_cfg.get("delta_flow_noise_std") is not None
+        if self._delta_flow:
+            self._norm_stats = norm_stats
+            unnorm_key = unnorm_key or data_cfg.get("stats_key")
+
         # Cache of PolicyNormProcessor instances per unnorm_key.
         # For single-dataset ckpts unnorm_key is auto-selected; for multi-dataset
         # ckpts clients must pass unnorm_key per request.
@@ -119,6 +125,13 @@ class PolicyServerWrapper:
     def _get_processor(self, unnorm_key: Optional[str]) -> PolicyNormProcessor:
         cache_key = unnorm_key if unnorm_key is not None else "__default__"
         if cache_key not in self._norm_processors:
+            if self._delta_flow:
+                from deployment.model_server.delta_flow_action import DeltaFlowActionProcessor
+
+                self._norm_processors[cache_key] = DeltaFlowActionProcessor(
+                    self._model_cfg["datasets"]["vla_data"], self._norm_stats, unnorm_key, self._action_chunk_size
+                )
+                return self._norm_processors[cache_key]
             if self._model_cfg.get('datasets', {}).get('vla_data', {}).get('dataset_py') in ('robotwin_eef', 'robotwin_eef_lerobot', 'robodojo_eef_lerobot'):
                 from examples.simBenchmarks.Robotwin.robotwin_eef import EEFNormProcessor
                 processor = EEFNormProcessor
@@ -155,9 +168,13 @@ class PolicyServerWrapper:
                 "The server does not infer or reorder camera views from training config."
             ),
         }
+        if self._delta_flow:
+            base["requires_executed_actions"] = True
         # Enrich with per-embodiment keys when a default processor already exists.
         if self._default_unnorm_key is not None:
             proc = self._get_processor(self._default_unnorm_key)
+            if self._delta_flow:
+                base["eef_format"] = proc.eef_format
             base["action_keys"] = proc.action_keys
             base["state_keys"] = proc.state_keys
         return base
@@ -190,6 +207,8 @@ class PolicyServerWrapper:
                     f"Pass one of {self._available_unnorm_keys}."
                 )
         proc = self._get_processor(effective_key)
+        if self._delta_flow:
+            return proc.predict_action(self._framework, examples, **kwargs)
 
         if self._model_cfg.get('datasets', {}).get('vla_data', {}).get('normalize_state_on_server', False):
             examples = [dict(example, state=proc.apply_state(example['state'])) for example in examples]

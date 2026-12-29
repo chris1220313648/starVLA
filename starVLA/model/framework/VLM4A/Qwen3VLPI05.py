@@ -59,6 +59,15 @@ class Qwen3VLPI05(PI05PrefixExpert):
         self.action_horizon = int(cfg.get('action_horizon', 16))
         self.state_dim = int(cfg.get('state_dim', 8))
         self.num_inference_steps = int(cfg.get('num_inference_steps', 10))
+        # This is action history, independent of the number of input images.
+        self.delta_flow_noise_std = data_cfg.get('delta_flow_noise_std')
+        if self.delta_flow_noise_std is not None:
+            self.delta_flow_noise_std = float(self.delta_flow_noise_std)
+            if not np.isfinite(self.delta_flow_noise_std) or self.delta_flow_noise_std < 0:
+                raise ValueError('delta_flow_noise_std must be finite and nonnegative')
+            horizon = int(data_cfg.get('action_horizon', self.action_horizon))
+            if horizon != self.action_horizon:
+                raise ValueError('Delta flow requires matching action and history horizons')
         self.gradient_checkpointing = bool(self.config.framework.qwenvl.enable_gradient_checkpointing)
         self.vlm_attention_mode = str(self.config.framework.get('vlm_attention_mode', 'causal'))
         if self.vlm_attention_mode not in ('causal', 'prefix_bidirectional'):
@@ -201,12 +210,38 @@ class Qwen3VLPI05(PI05PrefixExpert):
             cache.append((k, v))
         return tuple(cache)
 
+    def _delta_flow_source(self, examples, noise, device):
+        """Build the t=1 source from normalized history, independent of the action layout."""
+        shape = (len(examples), self.action_horizon, self.action_dim)
+        fields = ('past_actions', 'action_present', 'action_noise_mask')
+        if any(key not in e for e in examples for key in fields):
+            raise ValueError(f'Delta flow requires {fields} for every example')
+        history, present, perturb = (np.stack([e[key] for e in examples]) for key in fields)
+        if history.shape != shape or not np.isfinite(history).all():
+            raise ValueError(f'Expected finite past_actions with shape {shape}')
+        for mask in (present, perturb):
+            if mask.shape != (len(examples), self.action_dim) or mask.dtype != np.bool_:
+                raise ValueError('Expected boolean action masks with shape (batch, action_dim)')
+        if not present.any(axis=1).all() or (perturb & ~present).any():
+            raise ValueError('Noise may only be applied to valid action dimensions')
+        history = torch.as_tensor(history, device=device, dtype=torch.float32)
+        absent = torch.as_tensor(~present[:, None], device=device)
+        perturb = torch.as_tensor(perturb[:, None], device=device)
+        eps = (self.action_model.sample_action_noise(shape, device) if noise is None else
+               torch.as_tensor(noise, device=device, dtype=torch.float32))
+        if eps.shape != shape:
+            raise ValueError(f'Expected delta flow noise with shape {shape}')
+        source = torch.where(perturb, history + self.delta_flow_noise_std * eps, history)
+        return source.masked_fill_(absent, 0), absent
+
     def forward(self, examples, noise=None, time=None, **kwargs):
         actions = np.stack([e['action'] for e in examples])
         expected = (len(examples), self.action_horizon, self.action_dim)
         if actions.shape != expected or not np.isfinite(actions).all():
             raise ValueError(f'Expected finite actions with shape {expected}')
         actions = torch.as_tensor(actions, device=next(self.parameters()).device, dtype=torch.float32)
+        if self.delta_flow_noise_std is not None:
+            noise, _ = self._delta_flow_source(examples, noise, actions.device)
         noisy, target, _, time = self.action_model.prepare_flow_targets(actions, noise, time)
         prefix = self.prepare_prefix(examples)
         velocity = self.velocity(prefix, noisy, time, state=self._continuous_state(examples))
@@ -227,10 +262,16 @@ class Qwen3VLPI05(PI05PrefixExpert):
             cache = self.prefix_cache(prefix)
             state = self._continuous_state(examples)
             shape = (len(examples), self.action_horizon, self.action_dim)
-            actions = torch.randn(shape, device=device) if noise is None else torch.as_tensor(noise, device=device, dtype=torch.float32).clone()
+            absent = None
+            if self.delta_flow_noise_std is not None:
+                actions, absent = self._delta_flow_source(examples, noise, device)
+            else:
+                actions = torch.randn(shape, device=device) if noise is None else torch.as_tensor(noise, device=device, dtype=torch.float32).clone()
             if actions.shape != shape or not torch.isfinite(actions).all():
                 raise ValueError(f'Expected finite noise with shape {shape}')
             for step in range(steps):
                 time = torch.full((len(examples),), 1 - step / steps, device=device, dtype=torch.float32)
                 actions = actions - self.velocity(prefix, actions, time, cache=cache, state=state).float() / steps
+                if absent is not None:  # Keep absent dimensions zero throughout integration.
+                    actions.masked_fill_(absent, 0)
         return {'normalized_actions': actions.float().cpu().numpy()}

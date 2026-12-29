@@ -219,6 +219,37 @@ def normalize(values, stats):
     return np.clip(2 * (values - lo) / np.maximum(hi - lo, EPS) - 1, -bound, bound).astype(np.float32)
 
 
+def encode_past_actions(history, state, arms, action_stats, horizon, representation):
+    """Match the EEF targets' coordinates and normalization using only executed commands."""
+    dim = len(action_stats['norm_low'])
+    width = dim // len(ARMS)
+    state = np.asarray(state, dtype=np.float64)
+    history = np.asarray(history, dtype=np.float64)
+    if history.shape == (0,):  # An explicit empty list starts a new episode.
+        history = history.reshape(0, dim)
+    if dim not in (ROTVEC_DIM, DIM) or state.shape != (dim,) or history.ndim != 2 or history.shape[1] != dim:
+        raise ValueError(f'Expected EEF history (K, {dim}) and current state ({dim},)')
+    if not arms or len(set(arms)) != len(arms) or any(arm not in ARMS for arm in arms):
+        raise ValueError('Expected distinct EEF arms from left and right')
+    if not isinstance(horizon, (int, np.integer)) or horizon < 1:
+        raise ValueError('Expected a positive history horizon')
+    history = history[-horizon:] if len(history) else state[None]
+    if not np.isfinite(history).all() or not np.isfinite(state).all():
+        raise ValueError('Non-finite action history or current state')
+    if representation == 'state_rel_so3':
+        history = abs_to_state_rel_so3(history, state, arms)
+    elif representation != 'abs':
+        raise ValueError(f'Unsupported EEF representation: {representation}')
+    present = np.repeat([a in arms for a in ARMS], width)
+    noise_mask = present.copy()
+    noise_mask[width - 1::width] = False  # Grippers retain their historical values.
+    past = normalize(history, action_stats)
+    past[:, ~present] = 0
+    if len(past) < horizon:
+        past = np.pad(past, ((horizon - len(past), 0), (0, 0)), mode='edge')
+    return dict(past_actions=past, action_present=present, action_noise_mask=noise_mask)
+
+
 def norm_bounds(stat, quantile_dims):
     """Map quantile dimensions using q01/q99 and allow tails up to ±2.
 
@@ -833,7 +864,15 @@ class Subset:
         e = bisect.bisect_right(self.ends, g)
         ep = self.episodes.iloc[e]
         frame = g - (int(self.ends[e - 1]) if e else 0)
-        state, action, valid, present = self.window_vectors(e, ep, frame, frame + horizon)
+        # Read both windows in one pass. Frame is local to the continuous, cleaned span.
+        use_history_action = opts.get('use_history_action', False)
+        count = min(frame, horizon) if use_history_action else 0
+        state, action, valid, present = self.window_vectors(e, ep, frame - count, frame + horizon)
+        if use_history_action:
+            history_action = encode_past_actions(
+                action[:count], state[count], self.meta['arms'], stats['action'], horizon, opts['representation']
+            )
+            state, action, valid = state[count:], action[count:], valid[count:]
         if not valid.any():
             return None  # last frame of a next-state dataset has no target
         if 'train_anchors' in self.meta and not valid.all():
@@ -868,6 +907,8 @@ class Subset:
         lang = (tasks[int(rng.integers(len(tasks)))] if training else tasks[0]) if tasks else ''
         result = dict(image=images, state=state, action=action, action_mask=mask, lang=lang,
                       dataset_name=str(self.root), episode_index=int(ep['episode_index']), frame_index=frame)
+        if use_history_action:
+            result.update(history_action)
         if labels is not None:
             result['image_labels'] = labels
         return result
@@ -1409,6 +1450,7 @@ class V00EEFMixture(Dataset):
         self.rotvec = eef_dim(data_cfg) == ROTVEC_DIM
         stats_key = data_cfg.get('stats_key')
         representation = action_representation(data_cfg)
+        use_history_action = data_cfg.get('delta_flow_noise_std') is not None
         data_cfg = plain_config(data_cfg)
         root = Path(data_cfg.data_root_dir)
         self.index = json.loads((root / 'index.json').read_text())
@@ -1426,6 +1468,7 @@ class V00EEFMixture(Dataset):
         # image_input_mode: composite = one 320x384 canvas; multi_view = one natural-aspect image
         # per available view. Qwen can own resizing so it sees the original RGB pixels.
         self.opts = dict(representation=self.index['action_representation'], training=training,
+                         use_history_action=use_history_action,
                          color_jitter=float(data_cfg.get('color_jitter', 0.0)),
                          image_input_mode=str(data_cfg.get('image_input_mode', 'composite')),
                          qwen_native_resize=data_cfg.get('qwen_native_resize', False),
