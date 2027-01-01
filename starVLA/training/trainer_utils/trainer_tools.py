@@ -73,6 +73,20 @@ def setup_optimizer_and_scheduler(model, cfg) -> Tuple[torch.optim.Optimizer, to
         scheduler_specific_kwargs=trainer.scheduler_specific_kwargs,
     )
 
+    delays = trainer.get("lr_delay_steps", {})
+    if delays:
+        if not isinstance(lr_scheduler, torch.optim.lr_scheduler.LambdaLR):
+            raise ValueError("lr_delay_steps requires a LambdaLR scheduler")
+        indices = {group["name"]: i for i, group in enumerate(optimizer.param_groups)}
+        schedules = list(lr_scheduler.lr_lambdas)
+        for name, delay in delays.items():
+            if name not in indices or type(delay) is not int or delay < 0:
+                raise ValueError(f"Invalid lr_delay_steps for parameter group {name!r}: {delay!r}")
+            i = indices[name]
+            # Step counts completed updates. Rebuild LambdaLR to apply the delay at step zero too.
+            schedules[i] = lambda step, fn=schedules[i], d=delay: 0.0 if step < d else fn(step - d)
+        lr_scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, schedules)
+
     return optimizer, lr_scheduler
 
 
